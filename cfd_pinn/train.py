@@ -50,6 +50,7 @@ def train(
     loss_names = ("data", "physics", "continuity", "momentum", "temperature", "boundary", "total")
     history = {
         "total": [],
+        "closure_evaluations": 0,
         "samples": {
             sim_id: {name: [] for name in loss_names}
             for sim_id in simulation_ids
@@ -60,15 +61,18 @@ def train(
                            momentum=momentum_weight,
                            temperature=temperature_weight)
 
+    use_physics = any(physics_weights.values())
+
     network.train()
     parameters = tuple(p for p in network.parameters() if p.requires_grad)
 
-    batch_layout = [
-        (batch, len(batch.simulation_ids), len(batch.coords),
-         len(batch.simulation_ids) / (n_simulations * len(batch.coords)),
-         prepare_coefficients(batch.coords))
-        for batch in batches
-    ]
+    batch_layout = []
+    for batch in batches:
+        batch_size = len(batch.simulation_ids)
+        n_frames = len(batch.coords)
+        weight = batch_size / (n_simulations * n_frames)
+        coefficients = prepare_coefficients(batch.coords) if use_physics else None
+        batch_layout.append((batch, batch_size, n_frames, weight, coefficients))
 
     def evaluate(backward):
         batch_metrics = []
@@ -83,23 +87,23 @@ def train(
                 coords = batch.coords[frame_index].detach()
                 targets = batch.targets[frame_index]
 
-                prediction, derivatives = network.forward_with_derivatives(coords)
+                if use_physics:
+                    prediction, derivatives = network.forward_with_derivatives(coords)
 
-                residuals = physics.residuals(
-                    derivatives, coefficients=frame_coefficients[frame_index])
+                    residuals = physics.residuals(derivatives, coefficients=frame_coefficients[frame_index])
+                    physics_losses = {}
+
+                    for name, components in residuals.items():
+                        component_losses = [r.square().reshape(batch_size, n_points).mean(dim=1)
+                                            for r in components]
+                        physics_losses[name] = (component_losses[0] if len(component_losses) == 1
+                                                else torch.stack(component_losses).mean(dim=0))
+                    del derivatives, residuals, components, component_losses
+                else:
+                    prediction = network(coords)
+                    physics_losses = {name: targets.new_zeros(batch_size) for name in physics_weights}
 
                 data_loss = (prediction - targets).square().reshape(batch_size, -1).mean(dim=1)
-
-                physics_losses = {}
-
-                for name, components in residuals.items():
-
-                    component_losses = [r.square().reshape(batch_size, n_points).mean(dim=1)
-                                        for r in components]
-
-                    physics_losses[name] = (component_losses[0] if len(component_losses) == 1
-                                            else torch.stack(component_losses).mean(dim=0))
-
                 physics_loss = sum(physics_weights[name] * loss
                                    for name, loss in physics_losses.items())
 
@@ -132,12 +136,13 @@ def train(
                     metric_sums.add_(frame_metrics)
 
                 # Also release graphs during the post-step metrics evaluation.
-                del prediction, derivatives, residuals, data_loss, physics_losses
-                del components, component_losses, physics_loss, total_loss, boundary_loss
+                del prediction, data_loss, physics_losses
+                del physics_loss, total_loss, boundary_loss
 
             batch_metrics.append(metric_sums.div_(n_frames))
 
         return torch.cat(batch_metrics)
+
 
     is_lbfgs = isinstance(optimizer, torch.optim.LBFGS)
     device = next(network.parameters()).device
@@ -164,6 +169,7 @@ def train(
             optimizer.step()
 
         epoch_metrics = batch_metrics.cpu().tolist()
+        history["closure_evaluations"] += closure_calls
 
         for sim_id, metrics in zip(simulation_ids, epoch_metrics):
             for name, value in zip(loss_names, metrics):

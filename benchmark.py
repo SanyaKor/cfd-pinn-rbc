@@ -1,6 +1,6 @@
 """Benchmark Adam or L-BFGS with selectable physics and BC, excluding warmup and I/O."""
 import argparse
-from copy import copy, deepcopy
+from copy import deepcopy
 from datetime import datetime
 import json
 import math
@@ -34,9 +34,9 @@ def benchmark(output, *,
     if optimizer_name not in ('adam', 'lbfgs'):
         raise ValueError('optimizer must be adam or lbfgs (alias bfgs)')
 
-    copies = simulations
+    count = simulations
     batch_size = config.SIMULATIONS_PER_BATCH if batch_size is None else batch_size
-    if copies < 1 or batch_size < 1:
+    if count < 1 or batch_size < 1:
         raise ValueError('simulations and batch-size must be positive')
     if epochs < 1 or warmup < 1 or repeats < 1:
         raise ValueError('epochs, warmup and repeats must be positive')
@@ -62,7 +62,16 @@ def benchmark(output, *,
     torch.manual_seed(config.SEED)
     frames = list(config.SNAPSHOT_INDICES)
     frame_count = len(frames)
-    simulations = load_rbc_simulations(config.RBC_FILE, snapshot_indices=frames)
+    paths = [config.RBC_FILE]
+    if count > 1:
+        paths = [config.ROOT / 'samples/rbc/train' / f'rayleigh_benard_Rayleigh_1e{e}_Prandtl_{pr}.hdf5'
+                 for pr in (1, 2, 5) for e in (6, 7, 8, 9)]
+        if count > len(paths):
+            raise ValueError('Only 12 distinct RBC cases available')
+        paths = sorted(paths[:count])
+    simulations = [sim for path in paths for sim in load_rbc_simulations(path, snapshot_indices=frames)]
+    if len(simulations) != count:
+        raise ValueError('Expected one trajectory per file')
 
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
@@ -73,7 +82,7 @@ def benchmark(output, *,
     if frame_count == 1:
         # A single timestamp has zero span: use neighboring timestamps for scaling
         # only, without loading their fields or adding them to the training set.
-        with h5py.File(config.RBC_FILE, 'r') as source:
+        with h5py.File(paths[0], 'r') as source:
             times = source['dimensions/time'][:]
         lo, hi = max(0, frames[0] - 1), min(len(times) - 1, frames[0] + 1)
         span = float(times[hi] - times[lo])
@@ -89,8 +98,6 @@ def benchmark(output, *,
     for sim in simulations:
         sim.fields_normalized = [normalizer.transform('fields', v) for v in sim.fields]
 
-    # Share loaded tensors, but give each copy its own identity for metrics.
-    simulations = [copy(sim) for _ in range(copies) for sim in simulations]
     for simulation_id, sim in enumerate(simulations, start=1):
         sim.id = simulation_id
     batches = prepare_batches(simulations, batch_size)
@@ -102,11 +109,11 @@ def benchmark(output, *,
     #torch.set_float32_matmul_precision("high")
 
     network = PINN(n_input=5, n_output=4, n_hidden=config.N_HIDDEN, n_hidden_layers=config.N_HIDDEN_LAYERS,
-                   normalizer=normalizer).to(device)
+                   normalizer=normalizer, activation=config.ACTIVATION,
+                   sine_first_layer_scale=config.SINE_FIRST_LAYER_SCALE).to(device)
 
-    network.forward_with_derivatives = torch.compile(
-        network.forward_with_derivatives
-    )
+    if physics == "on":
+        network.forward_with_derivatives = torch.compile(network.forward_with_derivatives)
 
 
     physics_system = IncompressibleLESRBC()
@@ -142,17 +149,18 @@ def benchmark(output, *,
                   epochs_per_measurement=epochs, warmup_epochs=warmup,
                   repeats=repeats, device=str(device), torch_version=str(torch.__version__),
                   gpu_name=torch.cuda.get_device_name(device) if device.type == 'cuda' else None,
-                  model=dict(n_hidden=config.N_HIDDEN, n_hidden_layers=config.N_HIDDEN_LAYERS, activation='tanh'),
+                  model=dict(n_hidden=config.N_HIDDEN, n_hidden_layers=config.N_HIDDEN_LAYERS,
+                             activation=network.activation, sine_first_layer_scale=network.sine_first_layer_scale),
                   learning_rate=learning_rate, seed=config.SEED,
                   simulations_per_batch=batch_size,
-                  simulation_count=len(simulations),
+                  simulation_count=len(simulations), training_cases=[s.parameters for s in simulations],
                   simulation_ids=[sim.id for sim in simulations],
                   physics_weights=configured_physics_weights, boundary_weight=configured_bc_weight,
                   points_per_frame=[b.points_per_frame for b in batches],
                   note='Same initial weights and fresh optimizer state for each measurement. Warmup updates discarded. '
                        'Training timer includes forward, backward, optimizer, synchronization and epoch logging; '
                        'excludes loading, normalization, warmup and checkpoint I/O. '
-                       'All PDE residuals are computed even with physics=off (zero loss weights). '
+                       'With physics=off, PDE derivatives and residuals are skipped. '
                        'L-BFGS includes repeated closures and one post-step metrics evaluation per step. '
                        'This starts from random weights, not config.RESUME_CHECKPOINT, and measures cost, not BC quality.',
                   measurements=[])
@@ -171,7 +179,8 @@ def benchmark(output, *,
         + '-' * 60 + '\n'
         f'  Device       : {device_label}\n'
         f'  Optimizer    : {optimizer_name.upper()} (lr={learning_rate:g})\n'
-        f'  Frames       : {frame_count} from config.SNAPSHOT_INDICES\n'
+        f'  Network      : {config.N_HIDDEN_LAYERS} x {config.N_HIDDEN}, {network.activation}\n'
+        f'  Frames       : {frame_count} ({frames[0]}–{frames[-1]})\n'
         f'  Simulations  : {len(simulations)}\n'
         f'  Batch size   : {batch_size} ({len(batches)} batches)\n'
         f'  Physics / BC : {physics} / {bc}\n'
@@ -190,8 +199,8 @@ def benchmark(output, *,
         print(f'{arm}: measured {epochs} optimizer steps from identical initial state', flush=True)
         history = train(network, optimizer, epochs=epochs, boundary_weight=weight, **options)
         seconds = history['training_seconds']
-        closure_evaluations = (optimizer.state[next(network.parameters())].get('func_evals', 0)
-                               if optimizer_name == 'lbfgs' else epochs)
+        closure_evaluations = history.get('closure_evaluations', optimizer.state.get(
+            next(network.parameters()), {}).get('func_evals', epochs))
         report['measurements'].append(dict(
             repeat=repeat+1, arm=arm, physics_enabled=use_physics,
             physics_weights=physics_weights, boundary_weight=weight, training_seconds=seconds,
@@ -222,13 +231,20 @@ if __name__ == '__main__':
     parser.add_argument('--no-bc', dest='bc', action='store_const', const='off')
     parser.add_argument('--warmup', type=int, default=5)
     parser.add_argument('--repeats', type=int, default=1, help='Independent measurements from identical initial state')
-    parser.add_argument('--simulations', type=int, default=8, help='Copies of the trajectory loaded once')
+    parser.add_argument('--simulations', type=int, default=8, help='Number of distinct RBC trajectories')
     parser.add_argument('--batch-size', type=int, default=None, help='Simulations per batch; defaults to config')
     parser.add_argument('--device', choices=('cuda', 'cpu', 'mps'), default='cuda')
     parser.add_argument('--output', type=Path, default=config.ROOT / 'outputs' /
                         datetime.now().strftime('benchmark_%Y%m%d_%H%M%S_%f'))
 
+    parser.add_argument('--start-frame', type=int)
+    parser.add_argument('--end-frame', type=int)
     args = parser.parse_args()
+    if args.start_frame is not None or args.end_frame is not None:
+        if args.start_frame is None or args.end_frame is None or not 0 <= args.start_frame <= args.end_frame:
+            parser.error('Provide both frame limits with 0 <= start <= end')
+        config.SNAPSHOT_INDICES = list(range(args.start_frame, args.end_frame + 1))
+    config.N_HIDDEN_LAYERS, config.N_HIDDEN, config.ACTIVATION = 3, 64, 'sin'
     benchmark(args.output, epochs=args.epochs, warmup=args.warmup,
               repeats=args.repeats, device=args.device,
               physics=args.physics, bc=args.bc,

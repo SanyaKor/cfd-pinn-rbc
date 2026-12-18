@@ -4,7 +4,7 @@ import torch
 from cfd_pinn.normalizer import Normalizer, Mode
 from cfd_pinn.pinn import PINN
 from cfd_pinn.train import train
-from cfd_pinn.checkpoint import load_checkpoint, save_checkpoint
+from cfd_pinn.checkpoint import load_checkpoint, save_checkpoint, restore_training
 
 from cfd_pinn.physics.incompressible_les import IncompressibleLESRBC
 import config
@@ -12,7 +12,7 @@ from cfd_pinn.data.loader import load_rbc_simulations
 from cfd_pinn.data.batches import prepare_batches
 
 
-def run(config=config):
+def run(config=config, *, on_checkpoint=None):
     interval = getattr(config, "CHECKPOINT_INTERVAL", None)
     if interval is not None and (isinstance(interval, bool) or not isinstance(interval, int) or interval < 1):
         raise ValueError("CHECKPOINT_INTERVAL must be a positive integer or None")
@@ -53,7 +53,6 @@ def run(config=config):
     else:
         device = torch.device("cpu")
 
-
     print(f"Device: {device}")
 
     for sim in simulations:
@@ -72,22 +71,28 @@ def run(config=config):
         n_hidden=config.N_HIDDEN,
         n_hidden_layers=config.N_HIDDEN_LAYERS,
         normalizer=normalizer,
+        activation=config.ACTIVATION,
+        sine_first_layer_scale=config.SINE_FIRST_LAYER_SCALE,
     ).to(device)
 
+    optimizer_name = config.OPTIMIZER.lower()
+    if optimizer_name == "lbfgs":
+        optimizer = torch.optim.LBFGS(network.parameters(), line_search_fn="strong_wolfe", tolerance_change=1e-12)
+    elif optimizer_name == "adam":
+        optimizer = torch.optim.Adam(network.parameters(), lr=config.LEARNING_RATE)
+    else:
+        raise ValueError(f"Unknown optimizer: {optimizer_name}")
 
-    optimizer = torch.optim.Adam(network.parameters(), lr=config.LEARNING_RATE)
+    previous_epochs = restore_training(saved, network, optimizer, config)
 
-    previous_epochs = 0
     if saved is not None:
-        network.load_state_dict(saved["model"])
-        optimizer.load_state_dict(saved["optimizer"])
-        for group in optimizer.param_groups:
-            group["lr"] = config.LEARNING_RATE
-        previous_epochs = saved.get("total_epochs", saved["epochs"])
         print(f"Resumed after {previous_epochs} epochs; running {config.EPOCHS} more")
 
-    network.forward_with_derivatives = torch.compile(network.forward_with_derivatives)
-    print("Compiled physics forward; BC uses eager forward and CacheGrad")
+    if any((config.CONTINUITY_WEIGHT, config.MOMENTUM_WEIGHT, config.TEMPERATURE_WEIGHT)):
+        network.forward_with_derivatives = torch.compile(network.forward_with_derivatives)
+
+    print(f"Optimizer: {type(optimizer).__name__}; lr: {optimizer.param_groups[0]['lr']}")
+    print(f"Network: {config.N_HIDDEN_LAYERS} x {config.N_HIDDEN}; activation: {network.activation}")
 
     print(f"Frames: {len(config.SNAPSHOT_INDICES)}; epochs: {config.EPOCHS}; "
           f"checkpoint interval: {interval}; BC weight: {config.BOUNDARY_WEIGHT}")
@@ -96,17 +101,19 @@ def run(config=config):
     history = saved["history"] if saved is not None else None
     completed = previous_epochs
     target = previous_epochs + config.EPOCHS
-    # Run at least once for EPOCHS=0 to retain initial-checkpoint support.
-    while True:
-        steps = target - completed
-        if interval is not None:
-            steps = min(steps, interval - completed % interval)
+    checkpoints = range(completed + interval - completed % interval, target, interval) if interval else ()
+    final_path = Path(config.CHECKPOINT_PATH)
+
+    if on_checkpoint is not None:
+        on_checkpoint(network, batches, completed)
+
+    for next_epoch in (*checkpoints, target):
         segment = train(
             network=network,
             optimizer=optimizer,
             physics=physics,
             batches=batches,
-            epochs=steps,
+            epochs=next_epoch - completed,
             continuity_weight=config.CONTINUITY_WEIGHT,
             momentum_weight=config.MOMENTUM_WEIGHT,
             temperature_weight=config.TEMPERATURE_WEIGHT,
@@ -114,29 +121,38 @@ def run(config=config):
             completed_epochs=completed,
         )
 
-
         if history is not None:
             segment["total"] = history["total"] + segment["total"]
             for sim_id, metrics in segment["samples"].items():
                 for name, values in metrics.items():
                     metrics[name] = history["samples"][sim_id][name] + values
             segment["training_seconds"] += history.get("training_seconds", 0.0)
+            segment["closure_evaluations"] += history.get("closure_evaluations", 0)
+
         history = segment
-        completed += steps
-        final_path = Path(config.CHECKPOINT_PATH)
+        steps = next_epoch - completed
+        completed = next_epoch
         paths = []
+
         if interval is not None and steps > 0:
             paths.append(final_path.with_name(f"{final_path.stem}_epoch{completed}{final_path.suffix}"))
         if completed == target:
             paths.append(final_path)
+
         for path in paths:
             save_checkpoint(
-                path, network=network, optimizer=optimizer, normalizer=normalizer,
-                history=history, simulations=simulations, config=config,
+                path,
+                network=network,
+                optimizer=optimizer,
+                normalizer=normalizer,
+                history=history,
+                simulations=simulations,
+                config=config,
                 completed_epochs=completed,
             )
-        if completed == target:
-            break
+
+        if on_checkpoint is not None:
+            on_checkpoint(network, batches, completed)
 
     return network, simulations, history
 

@@ -1,14 +1,23 @@
+import math
 import torch
 from .normalizer import Normalizer
 from .derivatives import Derivatives
 
+class Sine(torch.nn.Module):
+    def forward(self, x):
+        return x.sin()
+
+
 class PINN(torch.nn.Module):
-    def __init__(self, n_input : int, n_hidden : int, n_output : int, n_hidden_layers : int, normalizer : Normalizer):
+    def __init__(self, n_input : int, n_hidden : int, n_output : int, n_hidden_layers : int, normalizer : Normalizer,
+                 activation='tanh', sine_first_layer_scale=4.0):
 
         super().__init__()
         self.normalizer = normalizer
 
-        activation_function = torch.nn.Tanh
+        self.activation = activation
+        self.sine_first_layer_scale = sine_first_layer_scale
+        activation_function = {'tanh': torch.nn.Tanh, 'sin': Sine}[activation]
 
         layers = [torch.nn.Linear(n_input, n_hidden), activation_function()]
 
@@ -18,6 +27,14 @@ class PINN(torch.nn.Module):
         layers.append(torch.nn.Linear(n_hidden, n_output))
 
         self.network = torch.nn.Sequential(*layers)
+        if activation == 'sin':
+            for index, layer in enumerate(self.network):
+                if isinstance(layer, torch.nn.Linear):
+                    bound = math.sqrt(6 / layer.in_features)
+                    if index == 0:
+                        bound *= sine_first_layer_scale
+                    torch.nn.init.uniform_(layer.weight, -bound, bound)
+                    torch.nn.init.zeros_(layer.bias)
 
     def forward(self, coords_physical : torch.Tensor) -> torch.Tensor:
         coords_normalized = self.normalizer.transform('coordinates', coords_physical)
@@ -54,16 +71,20 @@ class PINN(torch.nn.Module):
                 # Every derivative order uses the same weights, without bias.
                 derivatives = derivatives @ layer.weight.T
 
-            elif isinstance(layer, torch.nn.Tanh):
+            elif isinstance(layer, (torch.nn.Tanh, Sine)):
                 input_first = derivatives[:3]
                 input_second = derivatives[3:]
-                values = values.tanh()
-                slope = 1 - values.square()
-                curvature = -2 * values * slope
+                if isinstance(layer, Sine):
+                    slope = values.cos()
+                    values = values.sin()
+                    curvature = -values
+                else:
+                    values = values.tanh()
+                    slope = 1 - values.square()
+                    curvature = -2 * values * slope
 
-                # h_x = tanh'(z) * z_x; likewise for y and t.
+                # Chain rule for first and second coordinate derivatives.
                 first = slope * input_first
-                # h_xx = tanh'(z) * z_xx + tanh''(z) * z_x**2.
                 second = slope * input_second + curvature * input_first[:2].square()
                 derivatives = torch.cat((first, second), dim=0)
 

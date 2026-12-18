@@ -3,7 +3,7 @@ from pathlib import Path
 import torch
 
 def load_checkpoint(checkpoint_path, *, simulations, snapshot_indices):
-    """Load a compatible Adam checkpoint, or return None for a fresh run."""
+    """Load a compatible checkpoint, or return None for a fresh run."""
     if checkpoint_path is None:
         return None
     saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
@@ -11,9 +11,33 @@ def load_checkpoint(checkpoint_path, *, simulations, snapshot_indices):
         raise ValueError("Checkpoint uses different training cases")
     if saved.get("snapshot_indices") != snapshot_indices:
         raise ValueError("Checkpoint uses different snapshots")
-    if saved.get("training_config", {}).get("optimizer", "Adam") != "Adam":
-        raise ValueError("Resume requires an Adam checkpoint")
     return saved
+
+
+def restore_training(saved, network, optimizer, config):
+    """Restore weights and reuse optimizer history only for an unchanged objective."""
+    if saved is None:
+        return 0
+    if saved['model_config'].get('activation', 'tanh') != network.activation:
+        raise ValueError('Checkpoint activation differs from configured activation')
+    network.load_state_dict(saved['model'])
+
+    training = saved.get('training_config', {})
+    same_optimizer = training.get('optimizer', 'Adam').lower() == config.OPTIMIZER.lower()
+    same_loss = all(
+        training.get(name.lower()) == getattr(config, name)
+        for name in ('CONTINUITY_WEIGHT', 'MOMENTUM_WEIGHT', 'TEMPERATURE_WEIGHT', 'BOUNDARY_WEIGHT')
+    )
+    # Older checkpoints may contain data weights that are no longer used.
+    same_loss &= all(w == 1. for w in (saved.get('data_loss') or {}).get('weights', []))
+    if same_optimizer and same_loss:
+        optimizer.load_state_dict(saved['optimizer'])
+        if isinstance(optimizer, torch.optim.Adam):
+            for group in optimizer.param_groups:
+                group['lr'] = config.LEARNING_RATE
+    else:
+        print('Optimizer or loss weights changed; fresh optimizer state')
+    return saved.get('total_epochs', saved['epochs'])
 
 
 def save_checkpoint(checkpoint_path, *, network, optimizer, normalizer,
@@ -34,15 +58,17 @@ def save_checkpoint(checkpoint_path, *, network, optimizer, normalizer,
                 "n_output": 4,
                 "n_hidden": config.N_HIDDEN,
                 "n_hidden_layers": config.N_HIDDEN_LAYERS,
+                "activation": network.activation,
+                "sine_first_layer_scale": network.sine_first_layer_scale,
             },
             "training_config": {
-                "optimizer": "Adam",
+                "optimizer": type(optimizer).__name__,
                 "derivatives": "manual",
                 "seed": getattr(config, "SEED", None),
                 "resume_from": str(config.RESUME_CHECKPOINT) if config.RESUME_CHECKPOINT else None,
                 "temperature_weight": config.TEMPERATURE_WEIGHT,
                 "epochs": config.EPOCHS,
-                "learning_rate": config.LEARNING_RATE,
+                "learning_rate": optimizer.param_groups[0]["lr"],
                 "simulations_per_batch": config.SIMULATIONS_PER_BATCH,
                 "continuity_weight": config.CONTINUITY_WEIGHT,
                 "momentum_weight": config.MOMENTUM_WEIGHT,
