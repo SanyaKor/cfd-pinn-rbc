@@ -6,7 +6,7 @@ A PyTorch network that reconstructs 2D velocity, pressure and buoyancy from posi
 
 *Checkpoint 43,000 · 100 training snapshots (50–149) · Intermediate frames use linear interpolation.*
 
-[Download the full-resolution GIF (51 MB)](docs/assets/dns-vs-pinn.gif?raw=1)
+[Download the GIF (51 MB)](docs/assets/dns-vs-pinn.gif?raw=1)
 
 ```text
 (x, y, t, Pr, Ra) → (ux, uy, p, b)
