@@ -76,6 +76,7 @@ def benchmark(output, *,
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
 
+    time_column = simulations[0].axes.index("t")
     normalizer = Normalizer()
     normalizer.fit('coordinates', torch.cat([v for s in simulations for v in s.coords]), Mode.MIN_MAX)
 
@@ -90,8 +91,8 @@ def benchmark(output, *,
         if span <= 0:
             raise ValueError('Single-frame benchmark requires distinct neighboring timestamps')
 
-        normalizer.parameters['coordinates']['min'][2] = float(times[lo])
-        normalizer.parameters['coordinates']['span'][2] = span
+        normalizer.parameters['coordinates']['min'][time_column] = float(times[lo])
+        normalizer.parameters['coordinates']['span'][time_column] = span
 
     normalizer.fit('fields', torch.cat([v for s in simulations for v in s.fields]), Mode.MAX_ABS)
 
@@ -106,11 +107,14 @@ def benchmark(output, *,
 
     normalizer.to(device)
 
-    #torch.set_float32_matmul_precision("high")
-
-    network = PINN(n_input=5, n_output=4, n_hidden=config.N_HIDDEN, n_hidden_layers=config.N_HIDDEN_LAYERS,
-                   normalizer=normalizer, activation=config.ACTIVATION,
-                   sine_first_layer_scale=config.SINE_FIRST_LAYER_SCALE).to(device)
+    network = PINN.from_simulation(
+        simulations[0],
+        n_hidden=config.N_HIDDEN,
+        n_hidden_layers=config.N_HIDDEN_LAYERS,
+        normalizer=normalizer,
+        activation=config.ACTIVATION,
+        sine_first_layer_scale=config.SINE_FIRST_LAYER_SCALE,
+    ).to(device)
 
     if physics == "on":
         network.forward_with_derivatives = torch.compile(network.forward_with_derivatives)
@@ -144,8 +148,8 @@ def benchmark(output, *,
                   epoch_definition='One optimizer.step; L-BFGS may perform multiple internal iterations.',
                   derivatives="manual",
                   time_normalization={
-                      'min': float(normalizer.parameters['coordinates']['min'][2]),
-                      'span': float(normalizer.parameters['coordinates']['span'][2])},
+                      'min': float(normalizer.parameters['coordinates']['min'][time_column]),
+                      'span': float(normalizer.parameters['coordinates']['span'][time_column])},
                   epochs_per_measurement=epochs, warmup_epochs=warmup,
                   repeats=repeats, device=str(device), torch_version=str(torch.__version__),
                   gpu_name=torch.cuda.get_device_name(device) if device.type == 'cuda' else None,

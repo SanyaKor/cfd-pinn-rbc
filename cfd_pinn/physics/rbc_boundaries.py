@@ -2,15 +2,13 @@
 from cfd_pinn.physics.boundary_conditions import (
     Boundary, BoundaryConditions, ValueCondition, PeriodicCondition,
 )
+from cfd_pinn.checkpoint import LEGACY_FIELDS, LEGACY_INPUTS
 
 
-AXES = ("x", "y", "t")
-FIELDS = ("ux", "uy", "p", "b")
+def create_boundaries(points, *, axes=LEGACY_INPUTS[:3], fields=LEGACY_FIELDS):
 
-def create_boundaries(points):
-
-    boundarys = BoundaryConditions(fields=FIELDS, axes=AXES)
-    boundarys.add_many([
+    boundaries = BoundaryConditions(fields=fields, axes=axes)
+    boundaries.add_many([
         (
             ValueCondition,
             dict(
@@ -69,9 +67,9 @@ def create_boundaries(points):
                 coordinates=points[Boundary.LEFT],
                 paired_boundary=Boundary.RIGHT,
                 paired_coordinates=points[Boundary.RIGHT],
-                periodic_fields=FIELDS,
+                periodic_fields=fields,
                 derivative_orders=((), ("x",))
             )
         )
     ])
-    return boundarys
+    return boundaries

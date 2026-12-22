@@ -18,9 +18,9 @@ MOMENTUM_WEIGHT = 0.004
 TEMPERATURE_WEIGHT = 0.005
 BOUNDARY_WEIGHT = 0.1
 
-CHECKPOINT_PATH = ROOT / "outputs" / "rbc_reweighted" / "physics.pt"
+CHECKPOINT_PATH = ROOT / "outputs" / "rbc_physics" / "physics.pt"
 CHECKPOINT_INTERVAL = 50
-RESUME_CHECKPOINT = CHECKPOINT_PATH.with_name("physics_epoch43200.pt")
+RESUME_CHECKPOINT = ROOT / "outputs" / "rbc_reweighted" / "physics_epoch43200.pt"
 if not RESUME_CHECKPOINT.is_file():
     RESUME_CHECKPOINT = ROOT / "outputs" / "physics_epoch43200.pt"
 

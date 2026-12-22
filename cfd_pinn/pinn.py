@@ -1,19 +1,41 @@
 import math
+from dataclasses import dataclass
+
 import torch
+
+from .checkpoint import LEGACY_FIELDS, LEGACY_INPUTS
 from .normalizer import Normalizer
-from .derivatives import Derivatives
+
 
 class Sine(torch.nn.Module):
     def forward(self, x):
         return x.sin()
 
 
+@dataclass
+class Derivatives:
+    """Physical fields and their derivatives, keyed by differentiation axes."""
+
+    coords: torch.Tensor
+    input_names: tuple[str, ...]
+    field_names: tuple[str, ...]
+    data: dict[tuple[str, ...], torch.Tensor]
+
+    def get(self, field, wrt=()):
+        return self.data[tuple(wrt)][:, self.field_names.index(field)]
+
+
 class PINN(torch.nn.Module):
     def __init__(self, n_input : int, n_hidden : int, n_output : int, n_hidden_layers : int, normalizer : Normalizer,
-                 activation='tanh', sine_first_layer_scale=4.0):
+                 activation='tanh', sine_first_layer_scale=4.0, *,
+                 input_names=LEGACY_INPUTS, field_names=LEGACY_FIELDS):
 
         super().__init__()
         self.normalizer = normalizer
+        self.input_names = tuple(input_names)
+        self.field_names = tuple(field_names)
+        if n_input != len(self.input_names) or n_output != len(self.field_names):
+            raise ValueError("Network dimensions must match input and field names")
 
         self.activation = activation
         self.sine_first_layer_scale = sine_first_layer_scale
@@ -36,6 +58,11 @@ class PINN(torch.nn.Module):
                     torch.nn.init.uniform_(layer.weight, -bound, bound)
                     torch.nn.init.zeros_(layer.bias)
 
+    @classmethod
+    def from_simulation(cls, sim, **options):
+        return cls(n_input=len(sim.input_names), n_output=len(sim.field_names),
+                   input_names=sim.input_names, field_names=sim.field_names, **options)
+
     def forward(self, coords_physical : torch.Tensor) -> torch.Tensor:
         coords_normalized = self.normalizer.transform('coordinates', coords_physical)
         return self.network(coords_normalized)
@@ -53,16 +80,20 @@ class PINN(torch.nn.Module):
 
         if input_params['mode'] != 'min_max' or output_params['mode'] != 'max_abs':
             raise ValueError('Manual derivatives require MIN_MAX coordinates and MAX_ABS fields')
-        if coords.ndim != 2 or coords.shape[1] != 5:
-            raise ValueError('Expected coordinates [x, y, t, Pr, Ra]')
+        if coords.ndim != 2 or coords.shape[1] != len(self.input_names):
+            raise ValueError(f'Expected coordinates {self.input_names}')
 
         values = normalizer.transform('coordinates', coords)
 
-        # Channels: dx, dy, dt, dxx, dyy. Second input derivatives are zero.
-        seed = coords.new_zeros((5, 5))
-        axes = torch.arange(3, device=coords.device)
-        seed[axes, axes] = 2 / input_params['span'][:3]
-        derivatives = seed[:, None, :].expand(-1, len(coords), -1)
+        # Taylor channels are dx, dy, dt, dxx, dyy regardless of input column order.
+        spatial = ("x", "y")
+        axes = spatial + ("t",)
+        n_first, n_second = len(axes), len(spatial)
+        derivatives = coords.new_zeros((n_first + n_second, len(self.input_names)))
+        for row, axis in enumerate(axes):
+            column = self.input_names.index(axis)
+            derivatives[row, column] = 2 / input_params['span'][column]
+        derivatives = derivatives[:, None, :].expand(-1, len(coords), -1)
 
         for layer in self.network:
             if isinstance(layer, torch.nn.Linear):
@@ -72,8 +103,8 @@ class PINN(torch.nn.Module):
                 derivatives = derivatives @ layer.weight.T
 
             elif isinstance(layer, (torch.nn.Tanh, Sine)):
-                input_first = derivatives[:3]
-                input_second = derivatives[3:]
+                input_first = derivatives[:n_first]
+                input_second = derivatives[n_first:]
                 if isinstance(layer, Sine):
                     slope = values.cos()
                     values = values.sin()
@@ -85,24 +116,28 @@ class PINN(torch.nn.Module):
 
                 # Chain rule for first and second coordinate derivatives.
                 first = slope * input_first
-                second = slope * input_second + curvature * input_first[:2].square()
+                second = slope * input_second + curvature * input_first[:n_second].square()
                 derivatives = torch.cat((first, second), dim=0)
 
             else:
                 raise TypeError(f'Unsupported layer: {type(layer).__name__}')
 
-        if values.shape[1] != 4:
-            raise ValueError('Expected output fields [ux, uy, p, b]')
-
         # Data loss uses normalized predictions. PDEs use physical field units.
-        # Input scaling was already included in seed, so only output scaling remains.
+        # The input derivatives already account for coordinate normalization.
 
         scale = output_params['scale']
+        derivatives = derivatives * scale
+        data = {(): values * scale}
+        for axis, tensor in zip(axes, derivatives[:n_first]):
+            data[(axis,)] = tensor
+        for axis, tensor in zip(spatial, derivatives[n_first:]):
+            data[(axis, axis)] = tensor
+
         physical = Derivatives(
             coords=coords,
-            values=values * scale,
-            first=derivatives[:3] * scale,
-            second=derivatives[3:] * scale,
+            input_names=self.input_names,
+            field_names=self.field_names,
+            data=data,
         )
 
         return values, physical

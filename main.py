@@ -65,9 +65,8 @@ def run(config=config, *, on_checkpoint=None):
         batch.to(device)
 
     physics = IncompressibleLESRBC()
-    network = PINN(
-        n_input=5,
-        n_output=4,
+    network = PINN.from_simulation(
+        simulations[0],
         n_hidden=config.N_HIDDEN,
         n_hidden_layers=config.N_HIDDEN_LAYERS,
         normalizer=normalizer,
@@ -125,7 +124,8 @@ def run(config=config, *, on_checkpoint=None):
             segment["total"] = history["total"] + segment["total"]
             for sim_id, metrics in segment["samples"].items():
                 for name, values in metrics.items():
-                    metrics[name] = history["samples"][sim_id][name] + values
+                    previous = history["samples"][sim_id].get(name)
+                    metrics[name] = (previous if previous is not None else [0.] * completed) + values
             segment["training_seconds"] += history.get("training_seconds", 0.0)
             segment["closure_evaluations"] += history.get("closure_evaluations", 0)
 

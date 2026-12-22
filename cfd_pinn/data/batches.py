@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 
 from cfd_pinn.data.simulations import Simulation
+from cfd_pinn.physics.rbc_equations import transport_coefficients
 from cfd_pinn.physics.boundary_conditions import (
     Boundary, BoundaryBatch, BoundaryConditions,
     FunctionCondition, PeriodicCondition, ValueCondition,
@@ -17,14 +18,14 @@ class SimulationBatch:
     points_per_frame: int
     coords: list[torch.Tensor]
     targets: list[torch.Tensor]
-    nut: list[torch.Tensor]
     boundaries: list[BoundaryBatch]
+    coefficients: tuple[torch.Tensor, torch.Tensor]
 
     def to(self, device) -> None:
+        nu, kappa = self.coefficients
+        self.coefficients = nu.to(device), kappa.to(device)
         self.coords = [tensor.to(device) for tensor in self.coords]
         self.targets = [tensor.to(device) for tensor in self.targets]
-        self.nut = [tensor.to(device) for tensor in self.nut]
-
         for frame in self.boundaries:
             frame.to(device)
 
@@ -53,34 +54,21 @@ def prepare_batches(simulations: Sequence[Simulation], simulations_per_batch: in
 def _combine_simulations(group: Sequence[Simulation]) -> SimulationBatch:
 
     n_frames = len(group[0].coords)
-    boundary_frames = [
-        [sim.boundaries[frame_index] for sim in group]
-        for frame_index in range(n_frames)
-    ]
-    batch = SimulationBatch(
+    reference = group[0].coords[0]
+    points = len(reference)
+    pr = reference.new_tensor([sim.parameters["Pr"] for sim in group])
+    ra = reference.new_tensor([sim.parameters["Ra"] for sim in group])
+    nu, kappa = transport_coefficients(pr, ra)
+
+    boundaries = list(zip(*(sim.boundaries for sim in group), strict=True))
+    return SimulationBatch(
+        boundaries=_prepare_boundaries(boundaries) if boundaries else [],
         simulation_ids=[sim.id for sim in group],
-        points_per_frame=len(group[0].coords[0]),
-        coords=[],
-        targets=[],
-        nut=[],
-        boundaries=_prepare_boundaries(boundary_frames),
+        points_per_frame=points,
+        coords=[torch.cat([sim.coords[i] for sim in group]) for i in range(n_frames)],
+        targets=[torch.cat([sim.fields_normalized[i] for sim in group]) for i in range(n_frames)],
+        coefficients=(nu.repeat_interleave(points), kappa.repeat_interleave(points)),
     )
-
-    for frame_index in range(n_frames):
-        coords = []
-        targets = []
-        nut = []
-
-        for sim in group:
-            coords.append(sim.coords[frame_index])
-            targets.append(sim.fields_normalized[frame_index])
-            nut.append(sim.nut[frame_index])
-
-        batch.coords.append(torch.cat(coords))
-        batch.targets.append(torch.cat(targets))
-        batch.nut.append(torch.cat(nut))
-
-    return batch
 
 
 def _validate_simulations(simulations: Sequence[Simulation]) -> None:
@@ -94,20 +82,20 @@ def _validate_simulations(simulations: Sequence[Simulation]) -> None:
     if n_points == 0:
         raise ValueError("Frames must contain points")
 
+    first = simulations[0]
     for sim in simulations:
-        if any(len(values) != n_frames for values in (
-            sim.coords, sim.fields_normalized, sim.nut, sim.boundaries,
-        )):
-            raise ValueError("All simulations must have the same number of frames")
-
-        for values in (sim.coords, sim.fields_normalized, sim.nut):
-
+        if sim.input_names != first.input_names or sim.field_names != first.field_names:
+            raise ValueError("All simulations must use the same input and field order")
+        if bool(sim.boundaries) != bool(first.boundaries) or (sim.boundaries and len(sim.boundaries) != n_frames):
+            raise ValueError("Boundary frames must match all simulation frames")
+        for values in (sim.coords, sim.fields_normalized):
+            if len(values) != n_frames:
+                raise ValueError("All simulations must have the same number of frames")
             if any(len(tensor) != n_points for tensor in values):
                 raise ValueError("All frames must have the same number of points")
 
             if any(tensor.device.type != "cpu" for tensor in values):
                 raise ValueError("Prepare batches before transferring simulations to GPU")
-
 
 
 def _prepare_boundaries(frames: Sequence[Sequence[BoundaryConditions]]) -> list[BoundaryBatch]:

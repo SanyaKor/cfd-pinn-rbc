@@ -218,7 +218,7 @@ class BoundaryBatch:
                 condition.paired_coordinates = self.periodic_coordinates[right]
 
 
-def compute_batched_boundary_loss(network, frame: BoundaryBatch):
+def compute_batched_boundary_loss(network, frame: BoundaryBatch) -> torch.Tensor:
     """Share wall forwards and one periodic forward; network rows must be independent."""
     losses = [[] for _ in range(frame.simulation_count)]
 

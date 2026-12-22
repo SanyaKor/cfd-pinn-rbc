@@ -5,7 +5,6 @@ import torch
 
 from cfd_pinn.physics.boundary_conditions import compute_batched_boundary_loss
 from cfd_pinn.physics.physics_system import PhysicsSystem
-from cfd_pinn.physics.rbc_equations import prepare_coefficients
 from cfd_pinn.pinn import PINN
 from cfd_pinn.data.batches import SimulationBatch
 
@@ -40,6 +39,9 @@ def train(
     if not batches:
         raise ValueError("At least one batch is required")
 
+    if boundary_weight and any(not batch.boundaries for batch in batches):
+        raise ValueError("Boundary loss requires boundary conditions for each batch")
+
     simulation_ids = [sim_id for batch in batches for sim_id in batch.simulation_ids]
 
     n_simulations = len(simulation_ids)
@@ -71,13 +73,12 @@ def train(
         batch_size = len(batch.simulation_ids)
         n_frames = len(batch.coords)
         weight = batch_size / (n_simulations * n_frames)
-        coefficients = prepare_coefficients(batch.coords) if use_physics else None
-        batch_layout.append((batch, batch_size, n_frames, weight, coefficients))
+        batch_layout.append((batch, batch_size, n_frames, weight))
 
     def evaluate(backward):
         batch_metrics = []
 
-        for batch, batch_size, n_frames, weight, frame_coefficients in batch_layout:
+        for batch, batch_size, n_frames, weight in batch_layout:
 
             n_points = batch.points_per_frame
             metric_sums = batch.targets[0].new_zeros((batch_size, len(loss_names)))
@@ -90,8 +91,8 @@ def train(
                 if use_physics:
                     prediction, derivatives = network.forward_with_derivatives(coords)
 
-                    residuals = physics.residuals(derivatives, coefficients=frame_coefficients[frame_index])
-                    physics_losses = {}
+                    residuals = physics.residuals(derivatives, coefficients=batch.coefficients)
+                    physics_losses: dict[str, torch.Tensor] = {}
 
                     for name, components in residuals.items():
                         component_losses = [r.square().reshape(batch_size, n_points).mean(dim=1)
@@ -103,13 +104,16 @@ def train(
                     prediction = network(coords)
                     physics_losses = {name: targets.new_zeros(batch_size) for name in physics_weights}
 
-                data_loss = (prediction - targets).square().reshape(batch_size, -1).mean(dim=1)
-                physics_loss = sum(physics_weights[name] * loss
-                                   for name, loss in physics_losses.items())
+                data_loss: torch.Tensor = (prediction - targets).square().reshape(batch_size, -1).mean(dim=1)
+                physics_loss = (
+                    continuity_weight * physics_losses["continuity"]
+                    + momentum_weight * physics_losses["momentum"]
+                    + temperature_weight * physics_losses["temperature"]
+                )
 
-                total_loss = data_loss + physics_loss
+                data_physics_loss = data_loss + physics_loss
                 if backward:
-                    (total_loss.mean() * weight).backward(inputs=parameters)
+                    (data_physics_loss.mean() * weight).backward(inputs=parameters)
 
                 boundary_loss = torch.zeros_like(data_loss)
                 if boundary_weight != 0:
@@ -124,20 +128,19 @@ def train(
                 # Accumulate all simulations and metrics together, without
                 # creating autograd graphs or launching per-scalar operations.
                 with torch.no_grad():
-                    reported_total = (total_loss + boundary_weight * boundary_loss
-                                      if boundary_weight != 0 else total_loss)
+                    total_loss = data_physics_loss + boundary_loss * boundary_weight
 
                     frame_metrics = torch.stack((
                         data_loss, physics_loss,
                         physics_losses["continuity"], physics_losses["momentum"],
-                        physics_losses["temperature"], boundary_loss, reported_total,
+                        physics_losses["temperature"], boundary_loss, total_loss,
                     ), dim=1)
 
                     metric_sums.add_(frame_metrics)
 
                 # Also release graphs during the post-step metrics evaluation.
                 del prediction, data_loss, physics_losses
-                del physics_loss, total_loss, boundary_loss
+                del physics_loss, data_physics_loss, boundary_loss
 
             batch_metrics.append(metric_sums.div_(n_frames))
 

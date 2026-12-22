@@ -10,8 +10,10 @@ $$
 $$
 
 ```python
-nu, kappa = compute_coefficients(derivatives.coords)
+nu, kappa = batch.coefficients
 ```
+
+[Batch preparation](../../cfd_pinn/data/batches.py) reads `Pr` and `Ra` from each simulation once. It repeats each coefficient for every point in that simulation, matching the order of the stacked coordinates. All frames reuse the same pair of tensors.
 
 ## 1. Continuity
 
@@ -99,7 +101,7 @@ return dbdt + ux * dbdx + uy * dbdy - kappa * (dbdxx + dbdyy)
 
 For the PDEs, [`forward_with_derivatives`](../../cfd_pinn/pinn.py) uses Taylor-mode differentiation to propagate field values and their derivatives through each layer. It tracks the first two derivative orders of the Taylor series along each spatial axis and the first order in time. This avoids repeated `torch.autograd.grad` calls for coordinate derivatives and lets `torch.compile` optimize the forward pass. Together, these changes can substantially speed up training. [Boundary conditions](../../cfd_pinn/physics/README.md) use a separate eager forward pass with `CacheGrad` when derivatives are needed.
 
-**Reuse the precomputed derivatives when changing equations.** If a new term needs a derivative such as `xy`, extend `forward_with_derivatives` and [`Derivatives.get`](../../cfd_pinn/derivatives.py) to keep that calculation in the compiled forward pass.
+**Reuse the precomputed derivatives when changing equations.** For a mixed derivative such as `xy`, compute it in [`forward_with_derivatives`](../../cfd_pinn/pinn.py) and store it under `data[("x", "y")]`. Then read it with `derivatives.get("ux", ["x", "y"])`.
 
 ## Editing equations
 

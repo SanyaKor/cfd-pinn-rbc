@@ -10,7 +10,7 @@
 
 ## Examples
 
-Each example is one entry in `boundarys.add_many([...])` inside [create_boundaries(points)](rbc_boundaries.py). Import the condition classes you use from [boundary_conditions.py](boundary_conditions.py).
+Each example is one entry in `boundaries.add_many([...])` inside [create_boundaries(points)](rbc_boundaries.py). Import the condition classes you use from [boundary_conditions.py](boundary_conditions.py).
 
 ### 1. ValueCondition
 
@@ -71,7 +71,7 @@ $$
         coordinates=points[Boundary.LEFT],
         paired_boundary=Boundary.RIGHT,
         paired_coordinates=points[Boundary.RIGHT],
-        periodic_fields=FIELDS,
+        periodic_fields=fields,
         derivative_orders=((), ("x",))
     )
 ),
@@ -82,7 +82,7 @@ $$
 
 ## Writing boundary equations
 
-Write $A = B$ as a residual $A - B$. The callback receives physical predictions of shape `[N, 4]` in `FIELDS` order and a [CacheGrad](cache_grad.py) instance `d`. Return one residual per point, typically shape `[N]`. Leave squaring and averaging to the loss function.
+Write $A = B$ as a residual $A - B$. The callback receives physical predictions of shape `[N, 4]` in the field order from the loader and a [CacheGrad](cache_grad.py) instance `d`. Return one residual per point, typically shape `[N]`. Leave squaring and averaging to the loss function.
 
 | Equation | Callback |
 |---|---|

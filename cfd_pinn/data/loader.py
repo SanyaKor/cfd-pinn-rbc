@@ -1,19 +1,23 @@
-import h5py
-import torch
-
 from pathlib import Path
 
+import h5py
 import numpy as np
+import torch
 
 from cfd_pinn.data.simulations import Simulation
-
 from cfd_pinn.physics.boundary_conditions import Boundary
 from cfd_pinn.physics.rbc_boundaries import create_boundaries
 
 
-def load_rbc_simulations(data_root: Path, snapshot_indices: list[int] | None = None) -> list[Simulation]:
-    """Read a prepared file or directory, optionally selecting frame indices."""
+def _wall_points(x, y, time, axes):
+    x, y = np.broadcast_arrays(x, y)
+    columns = {"x": x, "y": y, "t": np.full(x.size, time)}
+    return torch.tensor(np.column_stack([columns[name] for name in axes]), dtype=torch.float32)
 
+
+
+def load_rbc_simulations(data_root: Path, snapshot_indices: list[int] | None = None) -> list[Simulation]:
+    """Read one trajectory per file. Dictionary order defines the tensor columns."""
     data_root = Path(data_root)
     paths = [data_root] if data_root.is_file() else sorted(data_root.glob("*.hdf5"))
     if not paths:
@@ -21,44 +25,51 @@ def load_rbc_simulations(data_root: Path, snapshot_indices: list[int] | None = N
 
     simulations = []
     for path in paths:
-        coords, fields, nut, boundaries = [], [], [], []
+        coords, fields, boundaries = [], [], []
         with h5py.File(path, "r") as f:
             if f["t0_fields/buoyancy"].shape[0] != 1:
                 raise ValueError(f"Expected one prepared trajectory: {path}")
-            ra = float(f["scalars/Rayleigh"][()])
-            pr = float(f["scalars/Prandtl"][()])
-            x = f["dimensions/x"][:]
-            y = f["dimensions/y"][:]
-            xx, yy = np.meshgrid(x, y, indexing="ij")
-
+            parameters = {
+                "Pr": float(f["scalars/Prandtl"][()]),
+                "Ra": float(f["scalars/Rayleigh"][()]),
+            }
+            grid_x, grid_y = f["dimensions/x"][:], f["dimensions/y"][:]
+            x, y = np.meshgrid(grid_x, grid_y, indexing="ij")
             times = f["dimensions/time"][:]
             indices = list(range(len(times))) if snapshot_indices is None else list(snapshot_indices)
             if not indices or len(set(indices)) != len(indices):
                 raise ValueError("Snapshot indices must be nonempty and unique")
-            if any(not isinstance(index, int) or not 0 <= index < len(times) for index in indices):
+            if any(not isinstance(i, int) or not 0 <= i < len(times) for i in indices):
                 raise ValueError(f"Invalid snapshot indices: {indices}")
-            for index in indices:
-                time = times[index]
-                velocity = f["t1_fields/velocity"][0, index]
-                pressure = f["t0_fields/pressure"][0, index]
-                buoyancy = f["t0_fields/buoyancy"][0, index]
-                coords.append(np.column_stack((xx.ravel(), yy.ravel(), np.full(xx.size, time))))
-                fields.append(np.column_stack((velocity.reshape(-1, 2), pressure.ravel(), buoyancy.ravel())))
-                # RBC has no eddy viscosity; Simulation currently requires this array.
-                nut.append(np.zeros(xx.size, dtype=np.float32))
 
-                # Physical walls are at y=0 and y=1, not the outer collocation nodes.
-                points = {
-                    Boundary.BOTTOM: np.column_stack((x, np.zeros_like(x), np.full(x.size, time))),
-                    Boundary.TOP: np.column_stack((x, np.ones_like(x), np.full(x.size, time))),
-                    Boundary.LEFT: np.column_stack((np.zeros_like(y), y, np.full(y.size, time))),
-                    Boundary.RIGHT: np.column_stack((np.full(y.size, 4.0), y, np.full(y.size, time))),
+            for i in indices:
+                coordinates = {"x": x.ravel(), "y": y.ravel(), "t": np.full(x.size, times[i])}
+                velocity = f["t1_fields/velocity"][0, i]
+                values = {
+                    "ux": velocity[..., 0].ravel(),
+                    "uy": velocity[..., 1].ravel(),
+                    "p": f["t0_fields/pressure"][0, i].ravel(),
+                    "b": f["t0_fields/buoyancy"][0, i].ravel(),
                 }
-                points = {side: torch.tensor(values, dtype=torch.float32) for side, values in points.items()}
-                boundaries.append(create_boundaries(points))
+                coords.append(np.column_stack(tuple(coordinates.values())))
+                fields.append(np.column_stack(tuple(values.values())))
+
+                # The physical walls are at y=0 and y=1, outside the collocation nodes.
+                axes = tuple(coordinates)
+                points = {
+                    Boundary.BOTTOM: _wall_points(grid_x, 0., times[i], axes),
+                    Boundary.TOP: _wall_points(grid_x, 1., times[i], axes),
+                    Boundary.LEFT: _wall_points(0., grid_y, times[i], axes),
+                    Boundary.RIGHT: _wall_points(4., grid_y, times[i], axes),
+                }
+                boundaries.append(create_boundaries(points, axes=axes, fields=tuple(values)))
 
         simulations.append(Simulation(
-            axes=("x", "y", "t"), parameters={"Ra": ra, "Pr": pr},
-            coords=coords, fields=fields, nut=nut, boundaries=boundaries,
+            axes=axes,
+            field_names=tuple(values),
+            parameters=parameters,
+            coords=coords,
+            fields=fields,
+            boundaries=boundaries,
         ))
     return simulations

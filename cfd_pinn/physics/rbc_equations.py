@@ -1,30 +1,20 @@
-"""RBC equations evaluated from precomputed physical derivatives.
-
-The derivative provider exposes coords and grad(field, axes).
-These functions do not create or configure a derivative calculator.
-"""
+"""RBC equations evaluated from precomputed physical derivatives."""
 
 import torch
 
-AXES = ("x", "y", "t", "Pr", "Ra")
-FIELDS = ("ux", "uy", "p", "b")
+from cfd_pinn.checkpoint import LEGACY_INPUTS
 
-@torch.no_grad()
-def compute_coefficients(coordinates):
 
-    pr = coordinates[:, AXES.index("Pr")]
-    ra = coordinates[:, AXES.index("Ra")]
-
+def transport_coefficients(pr, ra):
     return torch.sqrt(pr / ra), torch.rsqrt(ra * pr)
 
 
-def prepare_coefficients(frames):
-
-    reference = frames[0]
-    shared = compute_coefficients(reference)
-
-    return [shared if torch.equal(frame[:, 3:5], reference[:, 3:5])
-            else compute_coefficients(frame) for frame in frames]
+@torch.no_grad()
+def compute_coefficients(coordinates, input_names=LEGACY_INPUTS):
+    """Support standalone evaluations without a prepared batch."""
+    pr = coordinates[:, input_names.index("Pr")]
+    ra = coordinates[:, input_names.index("Ra")]
+    return transport_coefficients(pr, ra)
 
 
 def continuity_residual(derivatives):
@@ -37,10 +27,11 @@ def continuity_residual(derivatives):
 
     return dudx + dvdy
 
+
 def momentum_residuals(derivatives, nu=None):
 
     if nu is None:
-        nu, _ = compute_coefficients(derivatives.coords)
+        nu, _ = compute_coefficients(derivatives.coords, derivatives.input_names)
 
     u, v = derivatives.get("ux"), derivatives.get("uy")
 
@@ -68,11 +59,11 @@ def momentum_residuals(derivatives, nu=None):
     dvdxx = derivatives.get("uy", ["x", "x"])
     dvdyy = derivatives.get("uy", ["y", "y"])
 
-    # derivative with blank axes - just field
     b = derivatives.get("b")
 
     momentum_y = dvdt + u * dvdx + v * dvdy + dpdy - nu * (dvdxx + dvdyy) - b
     return momentum_x, momentum_y
+
 
 def temperature_residual(derivatives, kappa=None):
 
@@ -80,7 +71,7 @@ def temperature_residual(derivatives, kappa=None):
     # db/dt + u*db/dx + v*db/dy = kappa*laplacian(b)
 
     if kappa is None:
-        _, kappa = compute_coefficients(derivatives.coords)
+        _, kappa = compute_coefficients(derivatives.coords, derivatives.input_names)
 
     dbdt = derivatives.get("b", ["t"])
     dbdx = derivatives.get("b", ["x"])
@@ -94,9 +85,10 @@ def temperature_residual(derivatives, kappa=None):
 
     return dbdt + ux * dbdx + uy * dbdy - kappa * (dbdxx + dbdyy)
 
+
 def residuals(derivatives, coefficients=None):
 
-    nu, kappa = coefficients if coefficients is not None else compute_coefficients(derivatives.coords)
+    nu, kappa = coefficients if coefficients is not None else compute_coefficients(derivatives.coords, derivatives.input_names)
     return {
         "continuity": (continuity_residual(derivatives),),
         "momentum": momentum_residuals(derivatives, nu),
