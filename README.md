@@ -2,11 +2,9 @@
 
 A PyTorch network that reconstructs 2D velocity, pressure and buoyancy from position, time, and the Prandtl and Rayleigh numbers.
 
-![DNS on the left and PINN predictions on the right for both velocity components, pressure and buoyancy](docs/assets/dns-vs-pinn-preview.webp)
+https://github.com/user-attachments/assets/eeb2e4dc-5af0-4070-9835-acad1c25c613
 
 *Checkpoint 43,000 · 100 training snapshots (50–149) · Intermediate frames use linear interpolation.*
-
-[Download the GIF (51 MB)](docs/assets/dns-vs-pinn.gif?raw=1)
 
 ```text
 (x, y, t, Pr, Ra) → (ux, uy, p, b)
