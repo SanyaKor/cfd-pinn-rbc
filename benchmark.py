@@ -244,7 +244,6 @@ if __name__ == '__main__':
         if args.start_frame is None or args.end_frame is None or not 0 <= args.start_frame <= args.end_frame:
             parser.error('Provide both frame limits with 0 <= start <= end')
         config.SNAPSHOT_INDICES = list(range(args.start_frame, args.end_frame + 1))
-    config.N_HIDDEN_LAYERS, config.N_HIDDEN, config.ACTIVATION = 3, 64, 'sin'
     benchmark(args.output, epochs=args.epochs, warmup=args.warmup,
               repeats=args.repeats, device=args.device,
               physics=args.physics, bc=args.bc,

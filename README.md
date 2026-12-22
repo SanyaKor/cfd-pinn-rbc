@@ -1,88 +1,23 @@
-# CFD PINN
+# Rayleigh–Bénard PINN
 
-A small educational Physics-Informed Neural Network for approximating a steady OpenFOAM RANS solution.
+A PyTorch network that reconstructs 2D velocity, pressure and buoyancy from position, time, and the Prandtl and Rayleigh numbers.
 
-Repository: [github.com/SanyaKor/openfoam-car-aerodynamics](https://github.com/SanyaKor/openfoam-car-aerodynamics)
+![DNS on the left and PINN predictions on the right for both velocity components, pressure and buoyancy](docs/assets/dns-vs-pinn.gif)
 
-The project was originally based on a 3D automotive RANS case, which was adapted to a 2D OpenFOAM case. The OpenFOAM `cutPlane` function object was then used to extract the coordinates and flow fields from the computational plane and export them to VTK.
-
-The network maps a point in the 2D domain to velocity and pressure:
+*Checkpoint 43,000 · 100 training snapshots (50–149) · Intermediate frames use linear interpolation.*
 
 ```text
-(y, z) -> (Uy, Uz, p)
+(x, y, t, Pr, Ra) → (ux, uy, p, b)
 ```
 
-## Running
+## Quick start
 
-Install the dependencies:
+Install [uv](https://docs.astral.sh/uv/), then run `uv sync` from the repository root.
+Follow the [setup guide](docs/training/README.md) to prepare your HDF5 data and choose a checkpoint or a fresh run. Start training with `uv run python main.py`.
 
-```bash
-uv sync
-```
+## Guides
 
-Open `testing.ipynb`, select `.venv/bin/python` as the interpreter, and run all cells from top to bottom.
-
-Training can also be started without the notebook:
-
-```bash
-uv run python main.py
-```
-
-## Data
-
-The training data is loaded from `carCentrePlane.vtk`:
-
-- `y`, `z` — point coordinates;
-- `Uy`, `Uz` — velocity components;
-- `p` — pressure;
-- `nut` — turbulent kinematic viscosity.
-
-The coordinates are normalized to `[-1, 1]`. Each output field is divided by its own maximum absolute value.
-
-## Model
-
-The PINN has three hidden layers with 64 neurons per layer and `Tanh` activation functions.
-
-The total training loss is:
-
-```text
-total = data_loss
-      + continuity_weight * continuity_loss
-      + momentum_weight * momentum_loss
-```
-
-- `data` measures the difference between the PINN prediction and OpenFOAM data;
-- `continuity` is the incompressible continuity-equation residual;
-- `momentum` is the steady momentum-equation residual.
-
-The current weights are:
-
-```python
-CONTINUITY_WEIGHT = 1e-4
-MOMENTUM_WEIGHT = 1e-6
-```
-
-The training log prints raw physics losses. For example, `momentum=587` contributes only `587 * 1e-6 = 0.000587` to the total loss.
-
-`nut` is currently taken directly from the OpenFOAM solution. The viscous momentum term uses the simplified form `nu_effective * Laplacian(U)`.
-
-## Output
-
-The notebook displays:
-
-- training convergence;
-- OpenFOAM fields;
-- PINN predictions;
-- absolute errors;
-- RMSE for `Uy`, `Uz`, and `p`.
-
-## Project files
-
-```text
-VTKData.py       VTK reader
-normalizer.py    data normalization
-pinn.py          PINN and physics residuals
-train.py         training loop
-main.py          Python entry point
-testing.ipynb    training and visualization
-```
+- [Training and configuration](docs/training/README.md) — data layout, model settings, Adam, L-BFGS and checkpoints.
+- [Benchmarking](docs/benchmarking/README.md) — measure step time and compare training with and without physics or boundary conditions.
+- [Boundary conditions](cfd_pinn/physics/README.md) — set wall values, write gradient conditions and pair periodic boundaries.
+- [Physics equations](docs/equations/README.md) — change PDE residuals and access field derivatives.
