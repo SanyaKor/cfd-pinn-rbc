@@ -1,8 +1,13 @@
 from pathlib import Path
+from cfd_pinn.utils import Precision
+
+
 
 ROOT = Path(__file__).resolve().parent
 RBC_FILE = ROOT / "samples" / "rbc" / "train" / "rayleigh_benard_Rayleigh_1e6_Prandtl_1.hdf5"
 SNAPSHOT_INDICES = list(range(50, 150))
+
+PRECISION = Precision.FP32
 
 N_HIDDEN = 128
 N_HIDDEN_LAYERS = 4

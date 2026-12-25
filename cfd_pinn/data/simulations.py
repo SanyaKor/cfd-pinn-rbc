@@ -30,23 +30,29 @@ class Simulation:
         self.field_names = tuple(field_names)
         self.parameters = dict(parameters)
         self.input_names = self.axes + tuple(self.parameters)
+
         if any(frame.ndim != 2 or frame.shape[1] != len(self.field_names) for frame in fields):
             raise ValueError(f"Expected fields {self.field_names}")
 
-        self.fields = [torch.as_tensor(frame, dtype=torch.float32) for frame in fields]
-        self.coords = [self._with_parameters(torch.as_tensor(frame, dtype=torch.float32)) for frame in coords]
+        self.fields = [torch.as_tensor(frame, dtype=torch.get_default_dtype()) for frame in fields]
+        self.coords = [self._with_parameters(torch.as_tensor(frame, dtype=torch.get_default_dtype())) for frame in coords]
+
+
         self.boundaries = list(boundaries)
         if self.boundaries and len(self.boundaries) != len(self.coords):
             raise ValueError("Expected one set of boundary conditions per frame")
+
         for frame in self.boundaries:
             if frame.fields != self.field_names or frame.axes not in (self.axes, self.input_names):
                 raise ValueError("Boundary fields or axes differ from the simulation")
+
             frame.axes = self.input_names
             for condition in frame.conditions:
                 condition.axes = self.input_names
                 condition.coordinates = self._with_parameters(condition.coordinates)
                 if isinstance(condition, PeriodicCondition):
                     condition.paired_coordinates = self._with_parameters(condition.paired_coordinates)
+
         self.id = next(self._id_counter)
 
     def _with_parameters(self, coords):

@@ -12,7 +12,7 @@ from cfd_pinn.physics.rbc_boundaries import create_boundaries
 def _wall_points(x, y, time, axes):
     x, y = np.broadcast_arrays(x, y)
     columns = {"x": x, "y": y, "t": np.full(x.size, time)}
-    return torch.tensor(np.column_stack([columns[name] for name in axes]), dtype=torch.float32)
+    return torch.tensor(np.column_stack([columns[name] for name in axes]), dtype=torch.get_default_dtype())
 
 
 
@@ -25,7 +25,9 @@ def load_rbc_simulations(data_root: Path, snapshot_indices: list[int] | None = N
 
     simulations = []
     for path in paths:
+
         coords, fields, boundaries = [], [], []
+
         with h5py.File(path, "r") as f:
             if f["t0_fields/buoyancy"].shape[0] != 1:
                 raise ValueError(f"Expected one prepared trajectory: {path}")
@@ -33,10 +35,12 @@ def load_rbc_simulations(data_root: Path, snapshot_indices: list[int] | None = N
                 "Pr": float(f["scalars/Prandtl"][()]),
                 "Ra": float(f["scalars/Rayleigh"][()]),
             }
+
             grid_x, grid_y = f["dimensions/x"][:], f["dimensions/y"][:]
             x, y = np.meshgrid(grid_x, grid_y, indexing="ij")
             times = f["dimensions/time"][:]
             indices = list(range(len(times))) if snapshot_indices is None else list(snapshot_indices)
+
             if not indices or len(set(indices)) != len(indices):
                 raise ValueError("Snapshot indices must be nonempty and unique")
             if any(not isinstance(i, int) or not 0 <= i < len(times) for i in indices):
@@ -62,6 +66,7 @@ def load_rbc_simulations(data_root: Path, snapshot_indices: list[int] | None = N
                     Boundary.LEFT: _wall_points(0., grid_y, times[i], axes),
                     Boundary.RIGHT: _wall_points(4., grid_y, times[i], axes),
                 }
+
                 boundaries.append(create_boundaries(points, axes=axes, fields=tuple(values)))
 
         simulations.append(Simulation(

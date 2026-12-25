@@ -21,6 +21,8 @@ Follow the [setup guide](docs/training/README.md) to prepare your HDF5 data and 
 
 The mean relative L2 error across `ux`, `uy`, `p` and `b` was **2.71% on training frames 50–149**.
 
+The training trajectory comes from Polymathic AI’s [The Well — Rayleigh–Bénard Convection](https://huggingface.co/datasets/polymathic-ai/rayleigh_benard) dataset on Hugging Face.
+
 [Inference weights](https://github.com/SanyaKor/cfd-pinn-rbc/releases/download/v0.1.0/rbc_4x128_sin_physics_bc_43000_inference.pt) · [Full training checkpoint](https://github.com/SanyaKor/cfd-pinn-rbc/releases/download/v0.1.0/joint_4x128_sin_epoch43000.pt) · [DNS data](https://github.com/SanyaKor/cfd-pinn-rbc/releases/download/v0.1.0/rayleigh_benard_Rayleigh_1e6_Prandtl_1.hdf5) · [Metadata](https://github.com/SanyaKor/cfd-pinn-rbc/releases/download/v0.1.0/rayleigh_benard_Rayleigh_1e6_Prandtl_1.json)
 
 <details>

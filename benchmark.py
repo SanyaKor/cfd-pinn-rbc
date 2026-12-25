@@ -17,6 +17,7 @@ from cfd_pinn.normalizer import Normalizer, Mode
 from cfd_pinn.pinn import PINN
 from cfd_pinn.physics.incompressible_les import IncompressibleLESRBC
 from cfd_pinn.train import train
+from cfd_pinn.utils import setup_precision
 
 
 def benchmark(output, *,
@@ -30,6 +31,8 @@ def benchmark(output, *,
               batch_size=None,
               optimizer='adam'):
 
+
+    setup_precision(config.PRECISION)
     optimizer_name = 'lbfgs' if optimizer == 'bfgs' else optimizer
     if optimizer_name not in ('adam', 'lbfgs'):
         raise ValueError('optimizer must be adam or lbfgs (alias bfgs)')
@@ -147,6 +150,7 @@ def benchmark(output, *,
                   optimizer=optimizer_name, optimizer_options=optimizer_options,
                   epoch_definition='One optimizer.step; L-BFGS may perform multiple internal iterations.',
                   derivatives="manual",
+                  precision=config.PRECISION.name,
                   time_normalization={
                       'min': float(normalizer.parameters['coordinates']['min'][time_column]),
                       'span': float(normalizer.parameters['coordinates']['span'][time_column])},

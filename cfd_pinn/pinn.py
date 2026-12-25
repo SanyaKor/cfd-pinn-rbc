@@ -6,7 +6,6 @@ import torch
 from .checkpoint import LEGACY_FIELDS, LEGACY_INPUTS
 from .normalizer import Normalizer
 
-
 class Sine(torch.nn.Module):
     def forward(self, x):
         return x.sin()

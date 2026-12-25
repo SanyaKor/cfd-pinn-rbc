@@ -1,9 +1,11 @@
 from pathlib import Path
+import os
 
 import torch
 from cfd_pinn.normalizer import Normalizer, Mode
 from cfd_pinn.pinn import PINN
 from cfd_pinn.train import train
+from cfd_pinn.utils import setup_precision
 from cfd_pinn.checkpoint import load_checkpoint, save_checkpoint, restore_training
 
 from cfd_pinn.physics.incompressible_les import IncompressibleLESRBC
@@ -13,11 +15,14 @@ from cfd_pinn.data.batches import prepare_batches
 
 
 def run(config=config, *, on_checkpoint=None):
+
     interval = getattr(config, "CHECKPOINT_INTERVAL", None)
     if interval is not None and (isinstance(interval, bool) or not isinstance(interval, int) or interval < 1):
         raise ValueError("CHECKPOINT_INTERVAL must be a positive integer or None")
     if config.EPOCHS < 0:
         raise ValueError("EPOCHS must be nonnegative")
+
+    setup_precision(config.PRECISION)
     torch.manual_seed(config.SEED)
 
     simulations = load_rbc_simulations(config.RBC_FILE, snapshot_indices=config.SNAPSHOT_INDICES)
@@ -31,9 +36,16 @@ def run(config=config, *, on_checkpoint=None):
 
     if saved is not None:
         normalizer.parameters = saved["normalizer"]
+
+        for params in normalizer.parameters.values():
+            for key, value in params.items():
+                if isinstance(value, torch.Tensor):
+                    params[key] = value.to(torch.get_default_dtype())
+
         # IDs are allocated per process; preserve checkpoint history keys on resume.
         for sim, saved_id in zip(simulations, saved["history"]["samples"]):
             sim.id = saved_id
+
     else:
         normalizer.fit(
             "coordinates",
