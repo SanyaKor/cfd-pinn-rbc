@@ -8,12 +8,10 @@ from pathlib import Path
 from statistics import median
 
 import torch
-import h5py
 
 import config
 from cfd_pinn.data.loader import load_rbc_simulations
-from cfd_pinn.data.batches import prepare_batches
-from cfd_pinn.normalizer import Normalizer, Mode
+from main import _prepare_data, _create_optimizer
 from cfd_pinn.pinn import PINN
 from cfd_pinn.physics.incompressible_les import IncompressibleLESRBC
 from cfd_pinn.train import train
@@ -64,6 +62,8 @@ def benchmark(output, *,
 
     torch.manual_seed(config.SEED)
     frames = list(config.SNAPSHOT_INDICES)
+    if not frames:
+        raise ValueError("Select at least one snapshot")
     frame_count = len(frames)
     paths = [config.RBC_FILE]
     if count > 1:
@@ -80,35 +80,9 @@ def benchmark(output, *,
     output.mkdir(parents=True, exist_ok=False)
 
     time_column = simulations[0].axes.index("t")
-    normalizer = Normalizer()
-    normalizer.fit('coordinates', torch.cat([v for s in simulations for v in s.coords]), Mode.MIN_MAX)
-
-    if frame_count == 1:
-        # A single timestamp has zero span: use neighboring timestamps for scaling
-        # only, without loading their fields or adding them to the training set.
-        with h5py.File(paths[0], 'r') as source:
-            times = source['dimensions/time'][:]
-        lo, hi = max(0, frames[0] - 1), min(len(times) - 1, frames[0] + 1)
-        span = float(times[hi] - times[lo])
-
-        if span <= 0:
-            raise ValueError('Single-frame benchmark requires distinct neighboring timestamps')
-
-        normalizer.parameters['coordinates']['min'][time_column] = float(times[lo])
-        normalizer.parameters['coordinates']['span'][time_column] = span
-
-    normalizer.fit('fields', torch.cat([v for s in simulations for v in s.fields]), Mode.MAX_ABS)
-
-    for sim in simulations:
-        sim.fields_normalized = [normalizer.transform('fields', v) for v in sim.fields]
-
     for simulation_id, sim in enumerate(simulations, start=1):
         sim.id = simulation_id
-    batches = prepare_batches(simulations, batch_size)
-    for batch in batches:
-        batch.to(device)
-
-    normalizer.to(device)
+    normalizer, batches = _prepare_data(simulations, None, batch_size, device, include_bc=bc == "on")
 
     network = PINN.from_simulation(
         simulations[0],
@@ -125,10 +99,7 @@ def benchmark(output, *,
 
     physics_system = IncompressibleLESRBC()
 
-    if optimizer_name == 'lbfgs':
-        optimizer = torch.optim.LBFGS(network.parameters(), line_search_fn='strong_wolfe')
-    else:
-        optimizer = torch.optim.Adam(network.parameters(), lr=config.LEARNING_RATE)
+    optimizer = _create_optimizer(network, config, optimizer_name)
     optimizer_options = {k: v for k, v in optimizer.param_groups[0].items() if k != 'params'}
     learning_rate = optimizer.param_groups[0]['lr']
     initial_model = deepcopy(network.state_dict())
@@ -163,8 +134,8 @@ def benchmark(output, *,
                   simulations_per_batch=batch_size,
                   simulation_count=len(simulations), training_cases=[s.parameters for s in simulations],
                   simulation_ids=[sim.id for sim in simulations],
-                  physics_weights=configured_physics_weights, boundary_weight=configured_bc_weight,
-                  points_per_frame=[b.points_per_frame for b in batches],
+                  physics_weights=physics_weights, boundary_weight=weight,
+                  points_per_frame=[b.inputs.shape[1] // len(b.simulation_ids) for b in batches],
                   note='Same initial weights and fresh optimizer state for each measurement. Warmup updates discarded. '
                        'Training timer includes forward, backward, optimizer, synchronization and epoch logging; '
                        'excludes loading, normalization, warmup and checkpoint I/O. '
@@ -192,6 +163,8 @@ def benchmark(output, *,
         f'  Simulations  : {len(simulations)}\n'
         f'  Batch size   : {batch_size} ({len(batches)} batches)\n'
         f'  Physics / BC : {physics} / {bc}\n'
+        f'  PDE weights  : {physics_weights}, BC={weight:g}\n'
+        f'  Precision    : {config.PRECISION.name}, seed={config.SEED}\n'
         f'  Warmup       : {warmup} optimizer steps (excluded)\n'
         f'  Measurement  : {epochs} optimizer steps x {repeats} repeats\n'
         f'  Report       : {output / "report.json"}\n'
@@ -204,6 +177,8 @@ def benchmark(output, *,
         print(f'{arm}: warmup (excluded)', flush=True)
         train(network, optimizer, epochs=warmup, boundary_weight=weight, **options)
         reset()
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
         print(f'{arm}: measured {epochs} optimizer steps from identical initial state', flush=True)
         history = train(network, optimizer, epochs=epochs, boundary_weight=weight, **options)
         seconds = history['training_seconds']
@@ -214,6 +189,9 @@ def benchmark(output, *,
             physics_weights=physics_weights, boundary_weight=weight, training_seconds=seconds,
             seconds_per_epoch=seconds/epochs,
             closure_evaluations=closure_evaluations,
+            seconds_per_closure_including_overhead=seconds / closure_evaluations,
+            peak_allocated_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
+            peak_reserved_bytes=torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None,
             post_step_metric_evaluations=epochs if optimizer_name == 'lbfgs' else 0,
             last_losses={str(sid): {k: v[-1] for k, v in losses.items()}
                          for sid, losses in history['samples'].items()}))
