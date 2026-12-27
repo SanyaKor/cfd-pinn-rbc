@@ -55,4 +55,6 @@ For one simulation, point `RBC_FILE` at a single prepared file. For multiple sim
 - `measurements[].closure_evaluations` counts calls that compute the loss and gradients. L-BFGS can make several calls per step plus one evaluation of the accepted model for metrics.
 - To measure BC overhead, repeat the CUDA command with `--bc off` on an otherwise idle GPU. Keep everything else fixed. Compute `100 × (time_on / time_off − 1)` using the two median step times.
 
+CUDA measurements include peak allocated and reserved bytes after warmup. Other devices report null for both. The field `seconds_per_closure_including_overhead` divides measured training time by the number of closure evaluations. This includes optimizer work, logging and the L-BFGS post-step evaluation. Use `seconds_per_epoch` for the whole optimizer step.
+
 [Back to project](../../README.md)

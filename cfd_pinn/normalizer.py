@@ -35,7 +35,31 @@ class Normalizer:
         else:
             raise ValueError(f'Unsupported normalization mode: {mode}')
 
+    def fit_transform(self, name, tensor, mode):
+        self.fit(name, tensor, mode)
         return self.transform(name, tensor)
+
+    def fit_simulations(self, simulations):
+        bounds, scales = [], []
+        for sim in simulations:
+            low, high = torch.aminmax(sim.grid, dim=0)
+            times = sim.time
+            if sim.time_bounds is not None:
+                if sim.time_bounds[1] <= sim.time_bounds[0]:
+                    raise ValueError("Single-frame scaling requires distinct neighboring timestamps")
+                times = times.new_tensor(sim.time_bounds)
+
+            limits = {"x": (low[0], high[0]), "y": (low[1], high[1]), "t": (times.min(), times.max())}
+            params = sim.grid.new_tensor(list(sim.parameters.values()))
+            for i in (0, 1):
+                axes = torch.stack([limits[name][i] for name in sim.axes])
+                bounds.append(torch.cat((axes, params)))
+
+            low, high = torch.aminmax(sim.fields.flatten(0, 1), dim=0)
+            scales.append(torch.maximum(-low, high))
+
+        self.fit("coordinates", torch.stack(bounds), Mode.MIN_MAX)
+        self.fit("fields", torch.stack(scales), Mode.MAX_ABS)
 
     def transform(self, name, tensor):
 
@@ -72,8 +96,8 @@ class Normalizer:
             raise KeyError(f'Normalization parameters for {name!r} not found')
         return self.parameters[name]
 
-    def to(self, device) -> None:
+    def to(self, device=None, *, dtype=None) -> None:
         for parameters in self.parameters.values():
             for name, value in parameters.items():
                 if isinstance(value, torch.Tensor):
-                    parameters[name] = value.to(device)
+                    parameters[name] = value.to(device=device, dtype=dtype)

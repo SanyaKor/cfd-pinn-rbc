@@ -70,7 +70,7 @@ class PINN(torch.nn.Module):
         prediction_normalized = self.forward(coords_physical)
         return self.normalizer.denormalize('fields', prediction_normalized)
 
-    def forward_with_derivatives(self, coords):
+    def forward_with_derivatives(self, coords, *, spatial_first_only=False):
         """Compute predictions and dx, dy, dt, dxx, dyy for RBC physics."""
 
         normalizer = self.normalizer
@@ -86,8 +86,9 @@ class PINN(torch.nn.Module):
 
         # Taylor channels are dx, dy, dt, dxx, dyy regardless of input column order.
         spatial = ("x", "y")
-        axes = spatial + ("t",)
-        n_first, n_second = len(axes), len(spatial)
+        axes = spatial if spatial_first_only else spatial + ("t",)
+        n_first = len(axes)
+        n_second = 0 if spatial_first_only else len(spatial)
         derivatives = coords.new_zeros((n_first + n_second, len(self.input_names)))
         for row, axis in enumerate(axes):
             column = self.input_names.index(axis)
@@ -107,14 +108,19 @@ class PINN(torch.nn.Module):
                 if isinstance(layer, Sine):
                     slope = values.cos()
                     values = values.sin()
-                    curvature = -values
+                    if n_second:
+                        curvature = -values
                 else:
                     values = values.tanh()
                     slope = 1 - values.square()
-                    curvature = -2 * values * slope
+                    if n_second:
+                        curvature = -2 * values * slope
 
                 # Chain rule for first and second coordinate derivatives.
                 first = slope * input_first
+                if not n_second:
+                    derivatives = first
+                    continue
                 second = slope * input_second + curvature * input_first[:n_second].square()
                 derivatives = torch.cat((first, second), dim=0)
 

@@ -9,11 +9,9 @@ from cfd_pinn.physics.boundary_conditions import Boundary
 from cfd_pinn.physics.rbc_boundaries import create_boundaries
 
 
-def _wall_points(x, y, time, axes):
-    x, y = np.broadcast_arrays(x, y)
-    columns = {"x": x, "y": y, "t": np.full(x.size, time)}
-    return torch.tensor(np.column_stack([columns[name] for name in axes]), dtype=torch.get_default_dtype())
-
+def _wall_points(x, y, time, parameters):
+    columns = np.broadcast_arrays(x, y, time, *parameters.values())
+    return torch.as_tensor(np.column_stack(columns), dtype=torch.get_default_dtype())
 
 
 def load_rbc_simulations(data_root: Path, snapshot_indices: list[int] | None = None) -> list[Simulation]:
@@ -26,7 +24,7 @@ def load_rbc_simulations(data_root: Path, snapshot_indices: list[int] | None = N
     simulations = []
     for path in paths:
 
-        coords, fields, boundaries = [], [], []
+        boundaries = []
 
         with h5py.File(path, "r") as f:
             if f["t0_fields/buoyancy"].shape[0] != 1:
@@ -46,34 +44,37 @@ def load_rbc_simulations(data_root: Path, snapshot_indices: list[int] | None = N
             if any(not isinstance(i, int) or not 0 <= i < len(times) for i in indices):
                 raise ValueError(f"Invalid snapshot indices: {indices}")
 
-            for i in indices:
-                coordinates = {"x": x.ravel(), "y": y.ravel(), "t": np.full(x.size, times[i])}
+            grid = torch.as_tensor(np.column_stack((x.ravel(), y.ravel())), dtype=torch.get_default_dtype())
+            fields = grid.new_empty(len(indices), len(grid), 4)
+            input_names = ("x", "y", "t", *parameters)
+            field_names = ("ux", "uy", "p", "b")
+            time_bounds = None
+            if len(indices) == 1:
+                i = indices[0]
+                time_bounds = (float(times[max(i - 1, 0)]), float(times[min(i + 1, len(times) - 1)]))
+
+            for frame, i in enumerate(indices):
                 velocity = f["t1_fields/velocity"][0, i]
-                values = {
-                    "ux": velocity[..., 0].ravel(),
-                    "uy": velocity[..., 1].ravel(),
-                    "p": f["t0_fields/pressure"][0, i].ravel(),
-                    "b": f["t0_fields/buoyancy"][0, i].ravel(),
-                }
-                coords.append(np.column_stack(tuple(coordinates.values())))
-                fields.append(np.column_stack(tuple(values.values())))
+                fields[frame, :, :2] = torch.from_numpy(velocity.reshape(-1, 2))
+                fields[frame, :, 2] = torch.from_numpy(f["t0_fields/pressure"][0, i].ravel())
+                fields[frame, :, 3] = torch.from_numpy(f["t0_fields/buoyancy"][0, i].ravel())
 
                 # The physical walls are at y=0 and y=1, outside the collocation nodes.
-                axes = tuple(coordinates)
                 points = {
-                    Boundary.BOTTOM: _wall_points(grid_x, 0., times[i], axes),
-                    Boundary.TOP: _wall_points(grid_x, 1., times[i], axes),
-                    Boundary.LEFT: _wall_points(0., grid_y, times[i], axes),
-                    Boundary.RIGHT: _wall_points(4., grid_y, times[i], axes),
+                    Boundary.BOTTOM: _wall_points(grid_x, 0., times[i], parameters),
+                    Boundary.TOP: _wall_points(grid_x, 1., times[i], parameters),
+                    Boundary.LEFT: _wall_points(0., grid_y, times[i], parameters),
+                    Boundary.RIGHT: _wall_points(4., grid_y, times[i], parameters),
                 }
 
-                boundaries.append(create_boundaries(points, axes=axes, fields=tuple(values)))
+                boundaries.append(create_boundaries(points, axes=input_names, fields=field_names))
 
         simulations.append(Simulation(
-            axes=axes,
-            field_names=tuple(values),
+            field_names=field_names,
             parameters=parameters,
-            coords=coords,
+            grid=grid,
+            time=grid.new_tensor(times[indices]),
+            time_bounds=time_bounds,
             fields=fields,
             boundaries=boundaries,
         ))

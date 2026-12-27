@@ -22,6 +22,8 @@ class CacheGrad:
 
     def bind(self, coords: torch.Tensor, prediction: torch.Tensor):
 
+        if not torch.is_grad_enabled():
+            raise RuntimeError("Enable gradients for boundary predictions and CacheGrad.bind")
         if not coords.requires_grad:
             raise ValueError("Enable coords.requires_grad before computing predictions")
 
@@ -60,6 +62,7 @@ class CacheGrad:
     # Match the value/derivative accessor used by manual results and custom BCs.
     get = grad
 
+    @torch.enable_grad()
     def _autograd(self, field, axes):
 
         for order, axis in enumerate(axes):

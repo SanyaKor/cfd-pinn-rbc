@@ -86,11 +86,15 @@ def temperature_residual(derivatives, kappa=None):
     return dbdt + ux * dbdx + uy * dbdy - kappa * (dbdxx + dbdyy)
 
 
-def residuals(derivatives, coefficients=None):
-
-    nu, kappa = coefficients if coefficients is not None else compute_coefficients(derivatives.coords, derivatives.input_names)
-    return {
-        "continuity": (continuity_residual(derivatives),),
-        "momentum": momentum_residuals(derivatives, nu),
-        "temperature": (temperature_residual(derivatives, kappa),),
-    }
+def residuals(derivatives, coefficients=None, *, active=None):
+    if coefficients is None and (active is None or "momentum" in active or "temperature" in active):
+        coefficients = compute_coefficients(derivatives.coords, derivatives.input_names)
+    nu, kappa = coefficients if coefficients is not None else (None, None)
+    result = {}
+    if active is None or "continuity" in active:
+        result["continuity"] = (continuity_residual(derivatives),)
+    if active is None or "momentum" in active:
+        result["momentum"] = momentum_residuals(derivatives, nu)
+    if active is None or "temperature" in active:
+        result["temperature"] = (temperature_residual(derivatives, kappa),)
+    return result

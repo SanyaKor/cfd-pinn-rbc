@@ -1,17 +1,93 @@
-from pathlib import Path
-import os
-
 import torch
-from cfd_pinn.normalizer import Normalizer, Mode
+
+import config
+from cfd_pinn.checkpoint import (
+    checkpoint_schedule,
+    load_checkpoint,
+    merge_history,
+    restore_training,
+    save_checkpoint,
+)
+from cfd_pinn.data.batches import prepare_batches
+from cfd_pinn.data.loader import load_rbc_simulations
+from cfd_pinn.normalizer import Normalizer
+from cfd_pinn.physics.incompressible_les import IncompressibleLESRBC
 from cfd_pinn.pinn import PINN
 from cfd_pinn.train import train
 from cfd_pinn.utils import setup_precision
-from cfd_pinn.checkpoint import load_checkpoint, save_checkpoint, restore_training
 
-from cfd_pinn.physics.incompressible_les import IncompressibleLESRBC
-import config
-from cfd_pinn.data.loader import load_rbc_simulations
-from cfd_pinn.data.batches import prepare_batches
+
+def _select_device():
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def _prepare_data(simulations, saved, batch_size, device, *, include_bc=True):
+
+    normalizer = Normalizer()
+
+    if saved is None:
+        normalizer.fit_simulations(simulations)
+    else:
+        normalizer.parameters = saved["normalizer"]
+        normalizer.to(dtype=torch.get_default_dtype())
+
+        # Simulation IDs are allocated per process. Keep the keys used by saved metrics.
+        for sim, saved_id in zip(simulations, saved["history"]["samples"], strict=True):
+            sim.id = saved_id
+
+    batches = prepare_batches(simulations, batch_size, include_bc=include_bc, normalizer=normalizer)
+    normalizer.to(device)
+
+    for batch in batches:
+        batch.to(device)
+
+    return normalizer, batches
+
+
+def _create_optimizer(network, config, name=None):
+
+    name = (name or config.OPTIMIZER).lower()
+    if name == "adam":
+        return torch.optim.Adam(network.parameters(), lr=config.LEARNING_RATE)
+    if name == "lbfgs":
+        return torch.optim.LBFGS(
+            network.parameters(), line_search_fn="strong_wolfe",
+            max_iter=config.LBFGS_MAX_ITER, tolerance_change=config.LBFGS_TOLERANCE_CHANGE,
+        )
+    raise ValueError(f"Unknown optimizer: {name}")
+
+
+def _print_training_summary(config, device, optimizer, completed, interval, count):
+    options = optimizer.param_groups[0]
+    details = f"lr={options['lr']:g}"
+    if isinstance(optimizer, torch.optim.LBFGS):
+        details += (f", max_iter={options['max_iter']}, tolerance_change={options['tolerance_change']:g}"
+                    f", tolerance_grad={options['tolerance_grad']:g}, search={options['line_search_fn']}")
+    schedule = "final only"
+    if interval:
+        schedule = "every epoch" if interval == 1 else f"every {interval} epochs"
+    epochs = f"{config.EPOCHS} ({completed} → {completed + config.EPOCHS})"
+
+    print(
+        "\nTraining\n"
+        f"  Device       {device} ({config.PRECISION.name})\n"
+        f"  Network      {config.N_HIDDEN_LAYERS} × {config.N_HIDDEN}, {config.ACTIVATION}\n"
+        f"  Optimizer    {type(optimizer).__name__} ({details})\n"
+        f"  Simulations  {count} (batch={config.SIMULATIONS_PER_BATCH}, seed={config.SEED})\n"
+        f"  Input        {config.RBC_FILE}\n"
+        f"  Resume       {config.RESUME_CHECKPOINT or 'fresh run'}\n"
+        f"  PDE weights  continuity={config.CONTINUITY_WEIGHT:g}, momentum={config.MOMENTUM_WEIGHT:g}, "
+        f"temperature={config.TEMPERATURE_WEIGHT:g}\n"
+        f"  Frames       {len(config.SNAPSHOT_INDICES)}\n"
+        f"  Epochs       {epochs}\n"
+        f"  BC weight    {config.BOUNDARY_WEIGHT:g}\n"
+        f"  Checkpoints  {schedule}\n"
+        f"  Output       {config.CHECKPOINT_PATH}\n"
+    )
 
 
 def run(config=config, *, on_checkpoint=None):
@@ -24,57 +100,20 @@ def run(config=config, *, on_checkpoint=None):
 
     setup_precision(config.PRECISION)
     torch.manual_seed(config.SEED)
+    device = _select_device()
 
     simulations = load_rbc_simulations(config.RBC_FILE, snapshot_indices=config.SNAPSHOT_INDICES)
-    normalizer = Normalizer()
 
     saved = load_checkpoint(
         config.RESUME_CHECKPOINT,
         simulations=simulations,
-        snapshot_indices=config.SNAPSHOT_INDICES
+        snapshot_indices=config.SNAPSHOT_INDICES,
     )
 
-    if saved is not None:
-        normalizer.parameters = saved["normalizer"]
-
-        for params in normalizer.parameters.values():
-            for key, value in params.items():
-                if isinstance(value, torch.Tensor):
-                    params[key] = value.to(torch.get_default_dtype())
-
-        # IDs are allocated per process; preserve checkpoint history keys on resume.
-        for sim, saved_id in zip(simulations, saved["history"]["samples"]):
-            sim.id = saved_id
-
-    else:
-        normalizer.fit(
-            "coordinates",
-            torch.cat([coords for sim in simulations for coords in sim.coords]),
-            Mode.MIN_MAX
-        )
-        normalizer.fit(
-            "fields",
-            torch.cat([fields for sim in simulations for fields in sim.fields]),
-            Mode.MAX_ABS
-        )
-
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
-
-    print(f"Device: {device}")
-
-    for sim in simulations:
-        sim.fields_normalized = [normalizer.transform("fields", fields) for fields in sim.fields]
-
-    batches = prepare_batches(simulations, config.SIMULATIONS_PER_BATCH)
-
-    normalizer.to(device)
-    for batch in batches:
-        batch.to(device)
+    normalizer, batches = _prepare_data(
+        simulations, saved, config.SIMULATIONS_PER_BATCH, device,
+        include_bc=bool(config.BOUNDARY_WEIGHT or on_checkpoint),
+    )
 
     physics = IncompressibleLESRBC()
     network = PINN.from_simulation(
@@ -86,39 +125,20 @@ def run(config=config, *, on_checkpoint=None):
         sine_first_layer_scale=config.SINE_FIRST_LAYER_SCALE,
     ).to(device)
 
-    optimizer_name = config.OPTIMIZER.lower()
-    if optimizer_name == "lbfgs":
-        optimizer = torch.optim.LBFGS(network.parameters(), line_search_fn="strong_wolfe", tolerance_change=1e-12)
-    elif optimizer_name == "adam":
-        optimizer = torch.optim.Adam(network.parameters(), lr=config.LEARNING_RATE)
-    else:
-        raise ValueError(f"Unknown optimizer: {optimizer_name}")
-
-    previous_epochs = restore_training(saved, network, optimizer, config)
-
-    if saved is not None:
-        print(f"Resumed after {previous_epochs} epochs; running {config.EPOCHS} more")
+    optimizer = _create_optimizer(network, config)
+    completed = restore_training(saved, network, optimizer, config)
+    history = saved["history"] if saved is not None else None
+    target = completed + config.EPOCHS
 
     if any((config.CONTINUITY_WEIGHT, config.MOMENTUM_WEIGHT, config.TEMPERATURE_WEIGHT)):
         network.forward_with_derivatives = torch.compile(network.forward_with_derivatives)
 
-    print(f"Optimizer: {type(optimizer).__name__}; lr: {optimizer.param_groups[0]['lr']}")
-    print(f"Network: {config.N_HIDDEN_LAYERS} x {config.N_HIDDEN}; activation: {network.activation}")
-
-    print(f"Frames: {len(config.SNAPSHOT_INDICES)}; epochs: {config.EPOCHS}; "
-          f"checkpoint interval: {interval}; BC weight: {config.BOUNDARY_WEIGHT}")
-    print(f"Checkpoint destination: {config.CHECKPOINT_PATH}")
-
-    history = saved["history"] if saved is not None else None
-    completed = previous_epochs
-    target = previous_epochs + config.EPOCHS
-    checkpoints = range(completed + interval - completed % interval, target, interval) if interval else ()
-    final_path = Path(config.CHECKPOINT_PATH)
+    _print_training_summary(config, device, optimizer, completed, interval, len(simulations))
 
     if on_checkpoint is not None:
         on_checkpoint(network, batches, completed)
 
-    for next_epoch in (*checkpoints, target):
+    for next_epoch, paths in checkpoint_schedule(completed, target, interval, config.CHECKPOINT_PATH):
         segment = train(
             network=network,
             optimizer=optimizer,
@@ -132,36 +152,18 @@ def run(config=config, *, on_checkpoint=None):
             completed_epochs=completed,
         )
 
-        if history is not None:
-            segment["total"] = history["total"] + segment["total"]
-            for sim_id, metrics in segment["samples"].items():
-                for name, values in metrics.items():
-                    previous = history["samples"][sim_id].get(name)
-                    metrics[name] = (previous if previous is not None else [0.] * completed) + values
-            segment["training_seconds"] += history.get("training_seconds", 0.0)
-            segment["closure_evaluations"] += history.get("closure_evaluations", 0)
-
-        history = segment
-        steps = next_epoch - completed
+        history = merge_history(history, segment, completed)
         completed = next_epoch
-        paths = []
-
-        if interval is not None and steps > 0:
-            paths.append(final_path.with_name(f"{final_path.stem}_epoch{completed}{final_path.suffix}"))
-        if completed == target:
-            paths.append(final_path)
-
-        for path in paths:
-            save_checkpoint(
-                path,
-                network=network,
-                optimizer=optimizer,
-                normalizer=normalizer,
-                history=history,
-                simulations=simulations,
-                config=config,
-                completed_epochs=completed,
-            )
+        save_checkpoint(
+            paths[0], copies=paths[1:],
+            network=network,
+            optimizer=optimizer,
+            normalizer=normalizer,
+            history=history,
+            simulations=simulations,
+            config=config,
+            completed_epochs=completed,
+        )
 
         if on_checkpoint is not None:
             on_checkpoint(network, batches, completed)
