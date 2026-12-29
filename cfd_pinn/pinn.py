@@ -71,7 +71,7 @@ class PINN(torch.nn.Module):
         return self.normalizer.denormalize('fields', prediction_normalized)
 
     def forward_with_derivatives(self, coords, *, spatial_first_only=False):
-        """Compute predictions and dx, dy, dt, dxx, dyy for RBC physics."""
+        """Compute predictions, dx and dy, plus dt and the spatial Laplacian for full RBC."""
 
         normalizer = self.normalizer
         input_params = normalizer.parameters['coordinates']
@@ -84,45 +84,64 @@ class PINN(torch.nn.Module):
 
         values = normalizer.transform('coordinates', coords)
 
-        # Taylor channels are dx, dy, dt, dxx, dyy regardless of input column order.
-        spatial = ("x", "y")
-        axes = spatial if spatial_first_only else spatial + ("t",)
-        n_first = len(axes)
-        n_second = 0 if spatial_first_only else len(spatial)
-        derivatives = coords.new_zeros((n_first + n_second, len(self.input_names)))
-        for row, axis in enumerate(axes):
-            column = self.input_names.index(axis)
-            derivatives[row, column] = 2 / input_params['span'][column]
-        derivatives = derivatives[:, None, :].expand(-1, len(coords), -1)
+        # RBC diffusion uses only lap(u) = dxx(u) + dyy(u). Carrying the sum
+        # through each linear layer saves one channel per point (4 instead of 5).
+        # Continuity alone needs only dx and dy.
+        axes = ("x", "y") if spatial_first_only else ("x", "y", "t")
 
-        for layer in self.network:
+        n_first = len(axes)
+
+        columns = [self.input_names.index(axis) for axis in axes]
+        scales = 2 / input_params['span'][columns]
+
+        for index, layer in enumerate(self.network):
             if isinstance(layer, torch.nn.Linear):
 
                 values = layer(values)
-                # Every derivative order uses the same weights, without bias.
-                derivatives = derivatives @ layer.weight.T
+
+                if index == 0:
+                    # For z = W @ normalized_coords + b, dz/dx = W[:, x_col] * 2 / span_x.
+                    # The same rule holds for y and t. These slopes are constant across
+                    # points, so compute them once and broadcast at the first activation
+                    # instead of repeating the same matrix product for every point.
+                    derivatives = (layer.weight[:, columns].T * scales[:, None])[:, None, :]
+                else:
+                    # Linear layers preserve the sum: lap(W @ a + b) = W @ lap(a).
+                    # First derivatives use the same weights, and the bias drops out.
+                    derivatives = derivatives @ layer.weight.T
 
             elif isinstance(layer, (torch.nn.Tanh, Sine)):
                 input_first = derivatives[:n_first]
-                input_second = derivatives[n_first:]
+
                 if isinstance(layer, Sine):
                     slope = values.cos()
                     values = values.sin()
-                    if n_second:
+                    if not spatial_first_only:
                         curvature = -values
                 else:
                     values = values.tanh()
                     slope = 1 - values.square()
-                    if n_second:
+                    if not spatial_first_only:
                         curvature = -2 * values * slope
 
                 # Chain rule for first and second coordinate derivatives.
                 first = slope * input_first
-                if not n_second:
+                if spatial_first_only:
                     derivatives = first
                     continue
-                second = slope * input_second + curvature * input_first[:n_second].square()
-                derivatives = torch.cat((first, second), dim=0)
+
+                # Sum the chain rules for x and y only. Time is not a spatial axis.
+                # lap(f(z)) = f'(z) * lap(z) + f''(z) * ((dz/dx)^2 + (dz/dy)^2)
+                grad_sq = input_first[0].square() + input_first[1].square()
+
+                laplacian = curvature * grad_sq
+
+                # At the first activation (index 1), z is affine in x and y, so
+                # lap(z) = 0. Only the curvature term contributes to lap(f(z)).
+                if index != 1:
+                    laplacian = laplacian + slope * derivatives[n_first]
+
+                derivatives = torch.cat((first, laplacian.unsqueeze(0)), dim=0)
 
             else:
                 raise TypeError(f'Unsupported layer: {type(layer).__name__}')
@@ -132,11 +151,12 @@ class PINN(torch.nn.Module):
 
         scale = output_params['scale']
         derivatives = derivatives * scale
+
         data = {(): values * scale}
         for axis, tensor in zip(axes, derivatives[:n_first]):
             data[(axis,)] = tensor
-        for axis, tensor in zip(spatial, derivatives[n_first:]):
-            data[(axis, axis)] = tensor
+        if not spatial_first_only:
+            data[("lap",)] = derivatives[n_first]
 
         physical = Derivatives(
             coords=coords,

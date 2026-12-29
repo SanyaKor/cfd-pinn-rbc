@@ -43,10 +43,9 @@ def momentum_residuals(derivatives, nu=None):
     dudy = derivatives.get("ux", ["y"])
 
     dpdx = derivatives.get("p", ["x"])
-    dudxx = derivatives.get("ux", ["x", "x"])
-    dudyy = derivatives.get("ux", ["y", "y"])
+    lap_u = derivatives.get("ux", ["lap"])
 
-    momentum_x = dudt + u * dudx + v * dudy + dpdx - nu * (dudxx + dudyy)
+    momentum_x = dudt + u * dudx + v * dudy + dpdx - nu * lap_u
 
     # Equation 2b: vertical momentum, including buoyancy b.
     # dv/dt + u*dv/dx + v*dv/dy = -dp/dy + nu*laplacian(v) + b.
@@ -56,12 +55,11 @@ def momentum_residuals(derivatives, nu=None):
     dvdy = derivatives.get("uy", ["y"])
 
     dpdy = derivatives.get("p", ["y"])
-    dvdxx = derivatives.get("uy", ["x", "x"])
-    dvdyy = derivatives.get("uy", ["y", "y"])
+    lap_v = derivatives.get("uy", ["lap"])
 
     b = derivatives.get("b")
 
-    momentum_y = dvdt + u * dvdx + v * dvdy + dpdy - nu * (dvdxx + dvdyy) - b
+    momentum_y = dvdt + u * dvdx + v * dvdy + dpdy - nu * lap_v - b
     return momentum_x, momentum_y
 
 
@@ -80,10 +78,9 @@ def temperature_residual(derivatives, kappa=None):
     ux = derivatives.get("ux")
     uy = derivatives.get("uy")
 
-    dbdxx = derivatives.get("b", ["x", "x"])
-    dbdyy = derivatives.get("b", ["y", "y"])
+    lap_b = derivatives.get("b", ["lap"])
 
-    return dbdt + ux * dbdx + uy * dbdy - kappa * (dbdxx + dbdyy)
+    return dbdt + ux * dbdx + uy * dbdy - kappa * lap_b
 
 
 def residuals(derivatives, coefficients=None, *, active=None):
