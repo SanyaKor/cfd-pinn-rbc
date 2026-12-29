@@ -19,10 +19,38 @@ def synchronize(device):
     elif device.type == "mps":
         torch.mps.synchronize()
 
+@torch.compile
+def frame_mse(network, coordinates, targets, simulations):
+
+    error = network(coordinates) - targets
+
+    return error.square().reshape(
+        simulations, -1, targets.shape[-1]
+    ).mean(dim=1)
+
+
+@torch.no_grad()
+def relative_l2(network, batch):
+
+    simulations = len(batch.simulation_ids)
+    error = torch.zeros_like(batch.energy)
+
+    for x, y in zip(batch.inputs, batch.targets):
+        error.add_(frame_mse(network, x, y, simulations))
+
+    relative = (error / len(batch.inputs) / batch.energy).sqrt()
+    weights = 0.5 / (batch.energy * relative.clamp_min(1e-12))
+
+    return relative.mean(dim=1), weights
 
 def _frame_metrics(
-    network, physics, batch: SimulationBatch, index: int, weights: dict[str, float],
+    network, physics,
+    batch: SimulationBatch,
+    index: int,
+    weights: dict[str, float],
     frame_weight: float, parameters,
+    relative: torch.Tensor,
+    relative_weights: torch.Tensor,
 ) -> torch.Tensor:
     """Compute per-simulation losses and optionally accumulate this frame's gradients."""
     coords = batch.inputs[index].detach()
@@ -62,8 +90,12 @@ def _frame_metrics(
             prediction = network(coords)
             continuity = momentum = temperature = physics_loss = zero
 
-        data_loss = (prediction - targets).square().reshape(batch_size, -1).mean(dim=1)
-        interior_loss = data_loss + physics_loss
+        mse = (prediction - targets).square().reshape(
+            batch_size, -1, targets.shape[-1]
+        ).mean(dim=1)
+
+        data_loss = relative
+        interior_loss = (mse * relative_weights).mean(dim=1) + physics_loss
 
     # Release the interior graph before building the boundary graph.
     if parameters is not None:
@@ -79,7 +111,7 @@ def _frame_metrics(
         boundary_loss = torch.zeros_like(data_loss)
 
     with torch.no_grad():
-        total = interior_loss + boundary_loss * boundary_weight
+        total = data_loss + physics_loss + boundary_loss * boundary_weight
 
         metrics = (
             data_loss,
@@ -174,10 +206,13 @@ def train(
             frame_weight = batch_size / (n_simulations * n_frames)
             sums = batch.targets[0].new_zeros((batch_size, len(LOSS_NAMES)))
 
+            relative, relative_weights = relative_l2(network, batch)
+
             for index in range(n_frames):
                 frame = _frame_metrics(
                     network, physics, batch, index, weights, frame_weight,
                     parameters if backward else None,
+                    relative, relative_weights,
                 )
                 sums.add_(frame)
 

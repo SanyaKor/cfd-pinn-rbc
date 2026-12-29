@@ -18,6 +18,7 @@ class SimulationBatch:
     simulation_ids: list[int]
     inputs: torch.Tensor
     targets: torch.Tensor
+    energy: torch.Tensor
     boundaries: list[BoundaryBatch]
     coefficients: tuple[torch.Tensor, torch.Tensor]
 
@@ -26,6 +27,8 @@ class SimulationBatch:
         self.coefficients = nu.to(device), kappa.to(device)
         self.inputs = self.inputs.to(device)
         self.targets = self.targets.to(device)
+        self.energy = self.energy.to(device)
+
         for frame in self.boundaries:
             frame.to(device)
 
@@ -82,6 +85,7 @@ def _combine_simulations(group, normalizer, include_bc):
         simulation_ids=[sim.id for sim in group],
         inputs=inputs.flatten(1, 2),
         targets=targets.flatten(1, 2),
+        energy=targets.square().mean(dim=(0, 2)).clamp_min(1e-12),
         boundaries=boundaries,
         coefficients=(nu.repeat_interleave(points), kappa.repeat_interleave(points)),
     )

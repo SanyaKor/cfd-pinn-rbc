@@ -54,10 +54,13 @@ def restore_training(saved, network, optimizer, config):
 
     training = saved.get("training_config", {})
     same_optimizer = training.get("optimizer", "Adam").lower() == config.OPTIMIZER.lower()
+
     # Older checkpoints could weight individual fields. Training now weights them equally.
     data_weights = (saved.get("data_loss") or {}).get("weights", [])
+
     same_loss = (
-        training.get("continuity_weight") == config.CONTINUITY_WEIGHT
+        training.get("data_loss", "mse") == "relative_l2"
+        and training.get("continuity_weight") == config.CONTINUITY_WEIGHT
         and training.get("momentum_weight") == config.MOMENTUM_WEIGHT
         and training.get("temperature_weight") == config.TEMPERATURE_WEIGHT
         and training.get("boundary_weight", 0.0) == config.BOUNDARY_WEIGHT
@@ -92,6 +95,7 @@ def save_checkpoint(
 
     training_config = {
         "optimizer": type(optimizer).__name__,
+        "data_loss": "relative_l2",
         "precision": config.PRECISION.name,
         "optimizer_options": {k: v for k, v in optimizer.param_groups[0].items() if k != "params"},
         "learning_rate": optimizer.param_groups[0]["lr"],
